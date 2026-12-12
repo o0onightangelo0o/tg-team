@@ -1,0 +1,40 @@
+# نشر على Fly.io — بديل سحابي يعمل 24/7 بلا سيرفر تديره
+#   fly launch --no-deploy   ثم:  fly secrets set MANAGER_TOKEN=... STRATEGIST_TOKEN=... \
+#        CONTENT_TOKEN=... TECH_TOKEN=... MARKETER_TOKEN=... FINANCE_TOKEN=... \
+#        DEBATE_CHAT_ID=-100... OPENAI_API_KEY=... UPDATE_MODE=polling
+#   fly deploy
+# ملاحظة: Redis يُنشأ بـ  fly redis create   ثم ضع الرابط في REDIS_URL
+app = "tg-bot-orchestrator"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  UPDATE_MODE = "polling"
+  PORT = "8000"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = false      # ← لا تُوقف الآلة أبداً
+  auto_start_machines = true
+  min_machines_running = 1        # ← مفتاح العمل 24/7
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 100
+    soft_limit = 80
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[checks.health]
+  type = "http"
+  port = 8000
+  path = "/health"
+  interval = "30s"
+  timeout = "5s"
+  grace_period = "20s"

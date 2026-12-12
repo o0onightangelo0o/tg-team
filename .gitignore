@@ -1,0 +1,21 @@
+# أسرار — لا تُرفع أبداً
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# سجلات وبيانات وقت التشغيل
+logs/
+*.log
+redisdata/
+
+# نظام
+.DS_Store

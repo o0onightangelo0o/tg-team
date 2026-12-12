@@ -1,0 +1,114 @@
+"""
+الإعدادات العامة للنظام — تُقرأ من متغيرات البيئة (.env).
+
+كل بوت له توكن مستقل (BotFather) — البوتات تتحدث في مجموعة تيليجرام واحدة،
+وكل بوت يرسل رسالته بتوكنه الخاص حتى تظهر الرسالة باسمه وشخصيته.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .env_loader import load_env
+
+# تحميل .env أولاً وقبل أي قراءة — بلا اعتماد على python-dotenv
+load_env(override=False)
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.getenv(key, default).strip()
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return int(_env(key, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool = False) -> bool:
+    return _env(key, str(default)).lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    # ─── توكنات البوتات (6 توكنات من BotFather) ────────────────────────────
+    manager_token: str = field(default_factory=lambda: _env("MANAGER_TOKEN"))
+    strategist_token: str = field(default_factory=lambda: _env("STRATEGIST_TOKEN"))
+    content_token: str = field(default_factory=lambda: _env("CONTENT_TOKEN"))
+    tech_token: str = field(default_factory=lambda: _env("TECH_TOKEN"))
+    marketer_token: str = field(default_factory=lambda: _env("MARKETER_TOKEN"))
+    finance_token: str = field(default_factory=lambda: _env("FINANCE_TOKEN"))
+
+    # ─── مجموعة النقاش المشتركة (كل البوتات أعضاء فيها) ───────────────────
+    debate_chat_id: str = field(default_factory=lambda: _env("DEBATE_CHAT_ID", ""))
+
+    # ─── نموذج اللغة (متوافق مع OpenAI API وأي مزوّد متوافق) ──────────────
+    openai_api_key: str = field(default_factory=lambda: _env("OPENAI_API_KEY"))
+    openai_base_url: str = field(default_factory=lambda: _env("OPENAI_BASE_URL", "https://api.openai.com/v1"))
+    openai_model: str = field(default_factory=lambda: _env("OPENAI_MODEL", "gpt-4o-mini"))
+    llm_timeout: int = field(default_factory=lambda: _env_int("LLM_TIMEOUT", 90))
+    llm_max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 1200))
+
+    # ─── Redis (ذاكرة مشتركة + نظام Queue + قناة pub/sub) ─────────────────
+    redis_url: str = field(default_factory=lambda: _env("REDIS_URL", "redis://localhost:6379/0"))
+    redis_required: bool = field(default_factory=lambda: _env_bool("REDIS_REQUIRED", False))
+
+    # ─── Webhooks ─────────────────────────────────────────────────────────
+    # مثال: https://my-domain.com  → يصبح webhook البوت: /webhook/manager
+    webhook_base_url: str = field(default_factory=lambda: _env("WEBHOOK_BASE_URL", ""))
+    webhook_secret: str = field(default_factory=lambda: _env("WEBHOOK_SECRET", "change-me-secret"))
+    host: str = field(default_factory=lambda: _env("HOST", "0.0.0.0"))
+    port: int = field(default_factory=lambda: _env_int("PORT", 8000))
+
+    # ─── منطق النقاش ──────────────────────────────────────────────────────
+    max_rounds: int = field(default_factory=lambda: _env_int("MAX_ROUNDS", 3))
+    debate_queue_size: int = field(default_factory=lambda: _env_int("DEBATE_QUEUE_SIZE", 50))
+    debate_timeout: int = field(default_factory=lambda: _env_int("DEBATE_TIMEOUT", 600))
+    vote_threshold: float = field(default_factory=lambda: float(_env("VOTE_THRESHOLD", "0.5")))
+    broadcast_to_group: bool = field(default_factory=lambda: _env_bool("BROADCAST_TO_GROUP", True))
+    dashboard_token: str = field(default_factory=lambda: _env("DASHBOARD_TOKEN", ""))
+    demo_mode: bool = field(default_factory=lambda: _env_bool("DEMO_MODE", False))
+
+    # ─── نمط استقبال التحديثات ────────────────────────────────────────────
+    # polling : لا يحتاج دومين ولا HTTPS — الأنسب لـ24/7 على VPS أو جهاز محلي
+    # webhook : يحتاج رابطاً عاماً (https) — أقل ضغطاً وأسرع على نطاق واسع
+    update_mode: str = field(default_factory=lambda: _env("UPDATE_MODE", "polling").lower())
+    poll_timeout: int = field(default_factory=lambda: _env_int("POLL_TIMEOUT", 50))
+    poll_retry_max: int = field(default_factory=lambda: _env_int("POLL_RETRY_MAX", 30))
+    auto_register_webhooks: bool = field(
+        default_factory=lambda: _env_bool("AUTO_REGISTER_WEBHOOKS", True))
+    log_file: str = field(default_factory=lambda: _env("LOG_FILE", "logs/orchestrator.log"))
+    admin_ids: str = field(default_factory=lambda: _env("ADMIN_IDS", ""))
+    # ربط تلقائي بالمجموعة: يكفي إضافة المدير للمجموعة — لا حاجة لـDEBATE_CHAT_ID
+    auto_bind_chat: bool = field(default_factory=lambda: _env_bool("AUTO_BIND_CHAT", True))
+
+    @property
+    def admin_id_set(self) -> set[str]:
+        return {x.strip() for x in self.admin_ids.split(",") if x.strip()}
+
+    @property
+    def missing_tokens(self) -> list[str]:
+        keys = ["manager", "strategist", "content", "tech", "marketer", "finance"]
+        return [k for k in keys if not self.token_for(k)]
+
+    @property
+    def llm_enabled(self) -> bool:
+        return bool(self.openai_api_key)
+
+    def token_for(self, bot_key: str) -> str:
+        return {
+            "manager": self.manager_token,
+            "strategist": self.strategist_token,
+            "content": self.content_token,
+            "tech": self.tech_token,
+            "marketer": self.marketer_token,
+            "finance": self.finance_token,
+        }.get(bot_key, "")
+
+
+settings = Settings()
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DASHBOARD_DIR = BASE_DIR / "dashboard"
