@@ -44,6 +44,18 @@ class Settings:
     # ─── مجموعة النقاش المشتركة (كل البوتات أعضاء فيها) ───────────────────
     debate_chat_id: str = field(default_factory=lambda: _env("DEBATE_CHAT_ID", ""))
 
+    # ─── مزوّدو النموذج — سلسلة أولوية (كلهم متوافقون مع OpenAI) ─────────
+    groq_api_key: str = field(default_factory=lambda: _env("GROQ_API_KEY"))
+    groq_model: str = field(default_factory=lambda: _env("GROQ_MODEL", "llama-3.3-70b-versatile"))
+    gemini_api_key: str = field(default_factory=lambda: _env("GEMINI_API_KEY"))
+    gemini_model: str = field(default_factory=lambda: _env("GEMINI_MODEL", "gemini-2.5-flash"))
+    # مزوّد مجاني بلا مفتاح إطلاقاً (Pollinations) — بحد رد واحد كل 45 ثانية
+    keyless_llm: bool = field(default_factory=lambda: _env_bool("KEYLESS_LLM", True))
+    keyless_min_interval: int = field(default_factory=lambda: _env_int("KEYLESS_MIN_INTERVAL", 45))
+    keyless_model: str = field(default_factory=lambda: _env("KEYLESS_MODEL", "openai"))
+    keyless_base_url: str = field(
+        default_factory=lambda: _env("KEYLESS_BASE_URL", "https://text.pollinations.ai/openai"))
+
     # ─── نموذج اللغة (متوافق مع OpenAI API وأي مزوّد متوافق) ──────────────
     openai_api_key: str = field(default_factory=lambda: _env("OPENAI_API_KEY"))
     openai_base_url: str = field(default_factory=lambda: _env("OPENAI_BASE_URL", "https://api.openai.com/v1"))
@@ -77,6 +89,9 @@ class Settings:
     update_mode: str = field(default_factory=lambda: _env("UPDATE_MODE", "polling").lower())
     poll_timeout: int = field(default_factory=lambda: _env_int("POLL_TIMEOUT", 50))
     poll_retry_max: int = field(default_factory=lambda: _env_int("POLL_RETRY_MAX", 30))
+    # استقصاء المدير فقط (البوتات الأخرى تأخذ مهامها من Redis) — يوفّر الحصة
+    poll_manager_only: bool = field(
+        default_factory=lambda: _env_bool("POLL_MANAGER_ONLY", False))
     auto_register_webhooks: bool = field(
         default_factory=lambda: _env_bool("AUTO_REGISTER_WEBHOOKS", True))
     log_file: str = field(default_factory=lambda: _env("LOG_FILE", "logs/orchestrator.log"))
@@ -95,7 +110,21 @@ class Settings:
 
     @property
     def llm_enabled(self) -> bool:
-        return bool(self.openai_api_key)
+        """هل يوجد أي مزوّد نموذج (مفتاح أو المزوّد المجاني بلا مفتاح)؟"""
+        return bool(self.openai_api_key or self.groq_api_key
+                    or self.gemini_api_key or self.keyless_llm)
+
+    @property
+    def llm_provider_label(self) -> str:
+        if self.groq_api_key:
+            return f"Groq ({self.groq_model})"
+        if self.gemini_api_key:
+            return f"Gemini ({self.gemini_model})"
+        if self.openai_api_key:
+            return f"OpenAI ({self.openai_model})"
+        if self.keyless_llm:
+            return "مجاني بلا مفتاح (Pollinations — بطيء)"
+        return "وضع تجريبي (قوالب)"
 
     def token_for(self, bot_key: str) -> str:
         return {

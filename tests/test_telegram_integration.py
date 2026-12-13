@@ -85,7 +85,8 @@ class FakeTelegram:
 
 
 def settings(**kw) -> Settings:
-    base = dict(openai_api_key="", redis_url="redis://127.0.0.1:1/0",
+    base = dict(openai_api_key="", keyless_llm=False,
+                redis_url="redis://127.0.0.1:1/0",
                 manager_token="TOK-manager", strategist_token="TOK-strategist",
                 content_token="TOK-content", tech_token="TOK-tech",
                 marketer_token="TOK-marketer", finance_token="TOK-finance",

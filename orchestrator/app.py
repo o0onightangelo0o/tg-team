@@ -78,11 +78,14 @@ async def lifespan(app: FastAPI):
     # ── استقبال التحديثات ────────────────────────────────────────────
     pollers: dict[str, LongPoller] = {}
     if cfg.update_mode == "polling":
-        for key in ("manager", *AGENTS_BY_KEY.keys()):
+        # المدير فقط يستقبل الأوامر؛ بوتات الأعضاء تتلقى مهامها من Redis Queue
+        # (وفّرنا استقصاءها: صفر تكلفة، صفر تعارض، وأوامر أقل على تيليجرام)
+        for key in (["manager"] if cfg.poll_manager_only else
+                    ["manager", *AGENTS_BY_KEY.keys()]):
             token = cfg.token_for(key)
             if not token:
                 continue
-            poller = LongPoller(key, TelegramBot(key, token), manager, cfg)
+            poller = LongPoller(key, TelegramBot(key, token), manager, cfg, store)
             pollers[key] = poller
             await poller.start()
     else:
@@ -148,6 +151,7 @@ async def health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "llm": request.app.state.llm.enabled,
+        "llm_detail": request.app.state.llm.status(),
         "store": type(request.app.state.store).__name__,
         "update_mode": settings.update_mode,
         "debate_chat_id": settings.debate_chat_id,

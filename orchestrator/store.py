@@ -94,6 +94,21 @@ class Store(ABC):
     @abstractmethod
     async def get_binding(self, key: str) -> str | None: ...
 
+    # ── مفاتيح موزّعة (للنسخ المتعددة) ────────────────────────────
+    async def acquire_lock(self, key: str, ttl: int = 60) -> bool:
+        """قفل موزّع — يضمن نسخة واحدة فقط تستقبل التحديثات."""
+        return True
+
+    async def publish_event(self, channel: str, data: dict) -> None:
+        """بث حدث بسيط بين النسخ (مثل «نقاش مكتمل»)."""
+        return None
+
+    async def set_offset(self, key: str, value: int) -> None:
+        return None
+
+    async def get_offset(self, key: str) -> int | None:
+        return None
+
     # ── Dedup (منع معالجة نفس الرسالة مرتين) ──────────────────────
     @abstractmethod
     async def mark_seen(self, msg_id: str, ttl: int = 3600) -> bool:
@@ -178,6 +193,20 @@ class RedisStore(Store):
             await pubsub.unsubscribe(BUS_CHANNEL)
             await pubsub.close()
 
+    # ── مفاتيح موزّعة ─────────────────────────────────────────────
+    async def acquire_lock(self, key: str, ttl: int = 60) -> bool:
+        return bool(await self.redis.set(f"lock:{key}", "1", nx=True, ex=ttl))
+
+    async def publish_event(self, channel: str, data: dict) -> None:
+        await self.redis.publish(channel, json.dumps(data, ensure_ascii=False))
+
+    async def set_offset(self, key: str, value: int) -> None:
+        await self.redis.set(f"offset:{key}", value)
+
+    async def get_offset(self, key: str) -> int | None:
+        v = await self.redis.get(f"offset:{key}")
+        return int(v) if v is not None else None
+
     # ── الربط ─────────────────────────────────────────────────────
     async def set_binding(self, key: str, value: str) -> None:
         await self.redis.set(f"bind:{key}", value)
@@ -204,6 +233,8 @@ class InMemoryStore(Store):
         self._seen: dict[str, float] = {}
         self._subscribers: dict[str, list[asyncio.Queue[DebateMessage]]] = {}
         self._bindings: dict[str, str] = {}
+        self._offsets: dict[str, int] = {}
+        self.events: list[tuple[str, dict]] = []
         self._queue_size = queue_size
         self._lock = asyncio.Lock()
 
@@ -267,6 +298,19 @@ class InMemoryStore(Store):
                 yield await q.get()
         finally:
             self._subscribers[bot_key].remove(q)
+
+    # ── مفاتيح موزّعة ─────────────────────────────────────────────
+    async def acquire_lock(self, key: str, ttl: int = 60) -> bool:
+        return True   # نسخة واحدة داخل العملية — لا حاجة لقفل
+
+    async def publish_event(self, channel: str, data: dict) -> None:
+        self.events.append((channel, data))
+
+    async def set_offset(self, key: str, value: int) -> None:
+        self._offsets[key] = value
+
+    async def get_offset(self, key: str) -> int | None:
+        return self._offsets.get(key)
 
     # ── الربط ─────────────────────────────────────────────────────
     async def set_binding(self, key: str, value: str) -> None:

@@ -27,25 +27,65 @@ class LLMError(RuntimeError):
     pass
 
 
-# ══════════════════════════════════════════════════════════════════
-#  عميل متوافق مع OpenAI Chat Completions
-# ══════════════════════════════════════════════════════════════════
-class LLMClient:
-    def __init__(self, cfg: Settings | None = None):
-        self.cfg = cfg or default_settings
+class RateLimiter:
+    """
+    منظم معدّل محلي (min-interval) — يمنع تجاوز حدود المزوّد المجاني.
+    مثال: Pollinations يسمح برد واحد كل 45 ثانية لكل IP.
+    """
+
+    def __init__(self, min_interval: float = 0.0):
+        self.min_interval = float(min_interval)
+        self._lock = asyncio.Lock()
+        self._last = 0.0
+
+    async def wait(self) -> float:
+        async with self._lock:
+            now = time.monotonic()
+            delta = now - self._last
+            delay = 0.0
+            if delta < self.min_interval:
+                delay = self.min_interval - delta
+                await asyncio.sleep(delay)
+            self._last = time.monotonic()
+            return delay
+
+    def remaining(self) -> float:
+        """كم ثانية تبقّت قبل السماح بطلب جديد (بدون حجز)."""
+        if not self.min_interval:
+            return 0.0
+        return max(0.0, self.min_interval - (time.monotonic() - self._last))
+
+
+class Provider:
+    """مزوّد متوافق مع OpenAI Chat Completions."""
+
+    def __init__(self, name: str, base_url: str, api_key: str, model: str,
+                 *, min_interval: float = 0.0, supports_json_mode: bool = True,
+                 timeout: int = 90):
+        self.name = name
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.limiter = RateLimiter(min_interval)
+        self.supports_json_mode = supports_json_mode
+        self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
-        self._sem = asyncio.Semaphore(6)  # سقف التزامن لحماية حدود الـ API
+        self.success = 0
+        self.failed = 0
+        self.last_error = ""
 
     @property
-    def enabled(self) -> bool:
-        return self.cfg.llm_enabled
+    def label(self) -> str:
+        return f"{self.name} ({self.model})"
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
             self._client = httpx.AsyncClient(
-                base_url=self.cfg.openai_base_url.rstrip("/"),
-                timeout=self.cfg.llm_timeout,
-                headers={"Authorization": f"Bearer {self.cfg.openai_api_key}"},
+                timeout=self.timeout, headers=headers,
+                base_url=self.base_url,
             )
         return self._client
 
@@ -54,50 +94,147 @@ class LLMClient:
             await self._client.aclose()
             self._client = None
 
-    async def chat(
-        self,
-        system: str,
-        user: str,
-        *,
-        json_mode: bool = True,
-        temperature: float = 0.6,
-        max_tokens: int | None = None,
-        retries: int = 2,
-    ) -> str:
-        if not self.enabled:
-            raise LLMError("OPENAI_API_KEY غير مضبوط — الوضع التجريبي فقط")
-
+    async def chat(self, system: str, user: str, *, temperature: float = 0.6,
+                   max_tokens: int = 1200, rate_retries: int = 3) -> str:
+        await self.limiter.wait()
         payload: dict[str, Any] = {
-            "model": self.cfg.openai_model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "model": self.model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
             "temperature": temperature,
-            "max_tokens": max_tokens or self.cfg.llm_max_tokens,
+            "max_tokens": max_tokens,
         }
-        if json_mode:
+        if self.supports_json_mode:
             payload["response_format"] = {"type": "json_object"}
+        client = await self._http()
+        for attempt in range(rate_retries + 1):
+            resp = await client.post("/chat/completions", json=payload)
+            if resp.status_code == 200:
+                break
+            text = resp.text[:200]
+            is_rate = resp.status_code in (402, 429) or "FREE_LIMIT" in text
+            if is_rate and attempt < rate_retries:
+                # استخرج مدة الانتظار من الرسالة إن وُجدت، وإلا استخدم فاصلنا
+                wait = self.limiter.remaining() or self.limiter.min_interval or 20
+                wait = min(max(wait, 5), 80)
+                log.info("⏳ %s حد معدّل — انتظار %.0fث ثم إعادة المحاولة",
+                         self.name, wait)
+                await asyncio.sleep(wait)
+                self.limiter._last = time.monotonic()  # type: ignore[attr-defined]
+                continue
+            raise LLMError(f"{self.name} HTTP {resp.status_code}: {text}")
+        data = resp.json()
+        try:
+            return data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError) as exc:
+            raise LLMError(f"{self.name}: استجابة غير متوقعة") from exc
 
-        last_exc: Exception | None = None
+
+def build_providers(cfg: Settings) -> list[Provider]:
+    """
+    سلسلة الأولوية: الأسرع/الأجود أولاً.
+      1) Groq        — مجاني، سريع جداً (يحتاج مفتاحاً مجانياً)
+      2) Gemini      — طبقة مجانية سخية (يحتاج مفتاحاً)
+      3) OpenAI      — إن وُجد مفتاح مدفوع
+      4) Pollinations— مجاني بلا مفتاح (رد كل 45ث — احتياط أخير)
+    """
+    chain: list[Provider] = []
+    if cfg.groq_api_key:
+        chain.append(Provider("Groq", "https://api.groq.com/openai/v1",
+                              cfg.groq_api_key, cfg.groq_model,
+                              min_interval=0.0, timeout=cfg.llm_timeout))
+    if cfg.gemini_api_key:
+        chain.append(Provider("Gemini",
+                              "https://generativelanguage.googleapis.com/v1beta/openai",
+                              cfg.gemini_api_key, cfg.gemini_model,
+                              min_interval=0.0, timeout=cfg.llm_timeout))
+    if cfg.openai_api_key:
+        chain.append(Provider("OpenAI", cfg.openai_base_url,
+                              cfg.openai_api_key, cfg.openai_model,
+                              min_interval=0.0, timeout=cfg.llm_timeout))
+    if cfg.keyless_llm:
+        chain.append(Provider("Pollinations", cfg.keyless_base_url, "",
+                              cfg.keyless_model,
+                              min_interval=cfg.keyless_min_interval,
+                              supports_json_mode=False, timeout=120))
+    return chain
+
+
+class LLMClient:
+    """واجهة موحّدة فوق سلسلة المزوّدين مع تراجع تلقائي."""
+
+    def __init__(self, cfg: Settings | None = None):
+        self.cfg = cfg or default_settings
+        self.providers = build_providers(self.cfg)
+        self._sem = asyncio.Semaphore(6)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.providers)
+
+    @property
+    def pace_seconds(self) -> int:
+        """الفاصل الزمني بين تحرير مهام الوكلاء = أكبر فاصل مزوّد."""
+        if not self.providers:
+            return 0
+        return int(max(p.limiter.min_interval for p in self.providers))
+
+    @property
+    def slow_mode(self) -> bool:
+        """كل المزوّدين محدودون بمعدّل (نموذج مجاني)؟ → نقاش مختصر بجولة واحدة."""
+        return bool(self.providers) and all(
+            p.limiter.min_interval >= 5 for p in self.providers)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "label": self.cfg.llm_provider_label,
+            "providers": [
+                {"name": p.name, "model": p.model, "success": p.success,
+                 "failed": p.failed, "last_error": p.last_error,
+                 "min_interval": p.limiter.min_interval}
+                for p in self.providers
+            ],
+        }
+
+    async def close(self) -> None:
+        for p in self.providers:
+            await p.close()
+
+    async def chat(self, system: str, user: str, *, json_mode: bool = True,
+                   temperature: float = 0.6, max_tokens: int | None = None,
+                   retries: int = 1, timeout: float | None = None) -> str:
+        if not self.enabled:
+            raise LLMError("لا يوجد أي مزوّد نموذج مضبوط — وضع تجريبي فقط")
+        errors: list[str] = []
         async with self._sem:
-            for attempt in range(retries + 1):
-                try:
-                    client = await self._http()
-                    resp = await client.post("/chat/completions", json=payload)
-                    if resp.status_code in (429, 500, 502, 503, 504):
-                        raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                    resp.raise_for_status()
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"]
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    if attempt < retries:
-                        wait = 1.5 * (attempt + 1)
-                        log.warning("LLM فشل (محاولة %d): %s — إعادة بعد %.1fث",
-                                    attempt + 1, exc, wait)
-                        await asyncio.sleep(wait)
-        raise LLMError(f"فشل الاتصال بالنموذج: {last_exc}")
+            # استباقياً: إن كان المزوّد البطيء في فترة تبريد، انتظر بدل أن يصطدم
+            if len(self.providers) == 1:
+                wait = self.providers[0].limiter.remaining()
+                if wait > 1:
+                    log.info("⏳ انتظار %.0fث قبل طلب النموذج (حد معدّل)", wait)
+                    await asyncio.sleep(wait)
+            for provider in self.providers:
+                for attempt in range(retries + 1):
+                    try:
+                        text = await provider.chat(
+                            system, user, temperature=temperature,
+                            max_tokens=max_tokens or self.cfg.llm_max_tokens)
+                        provider.success += 1
+                        if provider.name != "Pollinations":
+                            log.debug("✅ ردّ من %s", provider.label)
+                        return text
+                    except Exception as exc:  # noqa: BLE001
+                        provider.failed += 1
+                        provider.last_error = str(exc)[:160]
+                        log.warning("⚠️ %s فشل: %s", provider.label, str(exc)[:140])
+                        errors.append(str(exc)[:120])
+                        # 429/402 = حد معدّل: انتقل للمزوّد التالي فوراً
+                        if any(c in str(exc) for c in ("429", "402", "FREE_LIMIT")):
+                            break
+                        if attempt < retries:
+                            await asyncio.sleep(1.5 * (attempt + 1))
+        raise LLMError("فشل كل المزوّدين: " + " | ".join(errors[:3]))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -141,7 +278,10 @@ def parse_agent_output(raw: str) -> AgentOutput:
     ]
     points = [str(p) for p in (data.get("points") or []) if str(p).strip()]
     try:
-        confidence = max(0, min(100, int(float(data.get("confidence", 60)))))
+        confidence = int(float(data.get("confidence", 60)))
+        if confidence <= 0:      # بعض النماذج تعيد 0 عند عدم اليقين
+            confidence = 45
+        confidence = max(10, min(100, confidence))
     except (TypeError, ValueError):
         confidence = 60
     return AgentOutput(
@@ -203,11 +343,15 @@ async def run_agent(
     started = time.perf_counter()
     if llm.enabled:
         try:
-            raw = await llm.chat(
+            # في الوضع البطيء قد ننتظر حتى 75ث + زمن التوليد
+            _timeout = 150.0 if getattr(llm, "slow_mode", False) else None
+            _call = llm.chat(
                 system=agent.system,
                 user=build_user_prompt(agent, topic, transcript, round_no, extra),
                 temperature=0.65,
             )
+            raw = await (asyncio.wait_for(_call, timeout=_timeout)
+                         if _timeout else _call)
             out = parse_agent_output(raw)
             ms = int((time.perf_counter() - started) * 1000)
             return out, "llm", ms

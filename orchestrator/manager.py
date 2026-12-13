@@ -82,11 +82,13 @@ class Manager:
         *,
         background: bool = True,
     ) -> Debate:
+        # في الوضع البطيء (نموذج مجاني بلا مفتاح) نجعلها جولة واحدة
+        rounds = 1 if getattr(self.llm, "slow_mode", False) else self.cfg.max_rounds
         debate = Debate(
             topic=topic.strip(),
             requester=requester,
             chat_id=chat_id or await self.resolve_chat_id(),
-            max_rounds=self.cfg.max_rounds,
+            max_rounds=rounds,
             status="queued",
         )
         await self.store.save_debate(debate)
@@ -194,20 +196,44 @@ class Manager:
         expected = {a.key for a in DEBATE_ORDER}
         received: set[str] = set()
 
-        # 1) ابذر المهام في قوائم الانتظار — ترتيب هرمي بالدور
-        for agent in DEBATE_ORDER:
-            await self.store.enqueue(agent.key, DebateMessage(
-                debate_id=debate_id,
-                sender="manager",
-                recipient=agent.key,
-                msg_type=MessageType.TASK,
-                content=debate.topic,
-                payload={"instruction": instruction, "round": round_no},
-                round=round_no,
-            ))
+        # 1) ابذر المهام — وفي الوضع البطيء حرّرها بمعدّل المدى حتى لا تتسابق
+        slow = getattr(self.llm, "slow_mode", False)
+        pace = getattr(self.llm, "pace_seconds", 0) if slow else 0
 
-        # 2) استمع على الناقل حتى تصل كل المساهمات أو تنتهي المهلة
-        deadline = asyncio.get_event_loop().time() + self.cfg.debate_timeout
+        async def release_tasks() -> None:
+            for agent in DEBATE_ORDER:
+                await self.store.enqueue(agent.key, DebateMessage(
+                    debate_id=debate_id,
+                    sender="manager",
+                    recipient=agent.key,
+                    msg_type=MessageType.TASK,
+                    content=debate.topic,
+                    payload={"instruction": instruction, "round": round_no},
+                    round=round_no,
+                ))
+                if pace:
+                    await asyncio.sleep(pace)
+
+        releaser = asyncio.create_task(release_tasks())
+
+        # 2) استمع للمساهمات (مع سقف يسمح بإكمال المساهمات المتأخرة)
+        timeout = self.cfg.debate_timeout
+        if slow:
+            timeout = max(timeout, int(pace * len(DEBATE_ORDER) + 180))
+        await self._collect_round(debate_id, round_no, expected, received, timeout)
+        if not releaser.done():
+            releaser.cancel()
+
+        # 3) شخّص المتأخرين
+        missing = expected - received
+        if missing:
+            log.warning("أعضاء لم يساهموا في الجولة %d: %s", round_no, missing)
+
+    async def _collect_round(self, debate_id: str, round_no: int,
+                             expected: set[str], received: set[str],
+                             timeout: int | None = None) -> None:
+        """يستمع على الناقل حتى تصل كل المساهمات أو تنتهي المهلة."""
+        deadline = asyncio.get_event_loop().time() + (timeout or self.cfg.debate_timeout)
         async for msg in self.store.subscribe("manager"):  # type: ignore[misc]
             if msg.debate_id != debate_id or msg.round != round_no:
                 continue
@@ -216,16 +242,11 @@ class Manager:
                 log.info("📥 جولة %d: وصلت مساهمة %s (%d/%d)",
                          round_no, msg.sender, len(received), len(expected))
             if received >= expected:
-                break
+                return
             if asyncio.get_event_loop().time() > deadline:
                 log.warning("انتهت مهلة الجولة %d: %s مفقود",
                             round_no, expected - received)
-                break
-
-        # 3) شخّص المتأخرين
-        missing = expected - received
-        if missing:
-            log.warning("أعضاء لم يساهموا في الجولة %d: %s", round_no, missing)
+                return
 
     # ══════════════════════════════════════════════════════════════
     #  تحليل الخلاف
@@ -263,6 +284,12 @@ class Manager:
             f"الأدوات التقنية 🛠️ → خطة النشر 📣 → الأرقام والميزانية 💰 → تصويت → قرار نهائي.\n"
             f"<i>معرّف النقاش: {debate.id}</i>"
         )
+        if getattr(self.llm, "slow_mode", False):
+            text += (
+                "\n\n⏳ <b>الوضع البطيء مفعّل</b> — النموذج المجاني يسمح برد واحد "
+                "كل ~45 ثانية، فسيستغرق النقاش 4–5 دقائق. الفريق يعمل الآن، "
+                "وستصل الرسائل تباعاً."
+            )
         await self._send(debate, text)
 
     async def _post_manager_note(self, debate: Debate, text: str) -> None:
@@ -329,9 +356,16 @@ class Manager:
                     + ("الستة مضبوطة" if not missing else f"ناقص: {', '.join(missing)}"))
 
         # 2) النموذج
-        rows.append(
-            (f"{ok_icon} النموذج: مفعّل ({self.cfg.openai_model})" if self.cfg.llm_enabled
-             else f"{warn_icon} النموذج: وضع تجريبي (بدون OPENAI_API_KEY) — الردود بقوالب"))
+        label = getattr(self.llm, "cfg", self.cfg).llm_provider_label
+        slow = getattr(self.llm, "slow_mode", False)
+        if self.cfg.llm_enabled:
+            rows.append(f"{ok_icon} النموذج: {label}"
+                        + ("  ⏳ (بطيء — رّد كل45ث)" if slow else "  ⚡ (سريع)"))
+            if slow:
+                rows.append("   💡 أضف GROQ_API_KEY مجاناً (console.groq.com/keys) "
+                            "لتصبح الردود فورية وأفضل جودة")
+        else:
+            rows.append(f"{warn_icon} النموذج: وضع تجريبي (قوالب)")
 
         # 3) التخزين
         store_name = type(self.store).__name__

@@ -1,0 +1,88 @@
+# ═══════════════════════════════════════════════════════════════════════
+#  تشغيل البوتات 24/7 مجاناً على GitHub Actions — بلا سيرفر، بلا بطاقة
+#
+#  كيف يعمل: كل مهمة تشغّل البوت حتى 5 ساعات و50 دقيقة (حد GitHub 6 ساعات)،
+#  ثم تُطلق تشغيلاً جديداً لنفسها (self-dispatch) — فتغطي اليوم بـ4 مهام متعاقبة.
+#  إن انقطعت مهمة، المهمة المجدولة التالية تستأنف خلال ≤6 ساعات، وتيليجرام
+#  يحتفظ بالتحديثات 24 ساعة فلا تضيع رسالة.
+#
+#  الإعداد المطلوب مرة واحدة (5 دقائق):
+#   1) مستودع GitHub **عام (public)** — الدقائق غير محدودة للمستودعات العامة
+#   2) Settings → Secrets and variables → Actions → New repository secret
+#      أضف: MANAGER_TOKEN, STRATEGIST_TOKEN, CONTENT_TOKEN, TECH_TOKEN,
+#           MARKETER_TOKEN, FINANCE_TOKEN, DEBATE_CHAT_ID
+#      (اختياري: GROQ_API_KEY لردود فورية بدل الوضع البطيء)
+#   3) Actions → تبويب Workflows → اختر "bot-24-7" → Run workflow
+# ═══════════════════════════════════════════════════════════════════════
+name: bot-24-7
+
+on:
+  schedule:
+    - cron: "5 */6 * * *"      # كل 6 ساعات (احتياط لو تعطّلت مهمة)
+  workflow_dispatch: {}         # تشغيل يدوي + تشغيل ذاتي بالخلفية
+
+permissions:
+  actions: write                # مطلوب لإعادة إطلاق تشغيل جديد
+
+# مهمة واحدة فقط في وقت واحد — يمنع تعارض getUpdates
+concurrency:
+  group: tg-bot-24-7
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355        # أقل من حد 6 ساعات بقليل
+    steps:
+      - name: جلب الكود
+        uses: actions/checkout@v4
+
+      - name: تثبيت Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: تثبيت المتطلبات
+        run: pip install -r requirements.txt
+
+      - name: كتابة .env من الأسرار
+        run: |
+          cat > .env <<EOF
+          MANAGER_TOKEN=${{ secrets.MANAGER_TOKEN }}
+          STRATEGIST_TOKEN=${{ secrets.STRATEGIST_TOKEN }}
+          CONTENT_TOKEN=${{ secrets.CONTENT_TOKEN }}
+          TECH_TOKEN=${{ secrets.TECH_TOKEN }}
+          MARKETER_TOKEN=${{ secrets.MARKETER_TOKEN }}
+          FINANCE_TOKEN=${{ secrets.FINANCE_TOKEN }}
+          DEBATE_CHAT_ID=${{ secrets.DEBATE_CHAT_ID }}
+          GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL=llama-3.3-70b-versatile
+          OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+          UPDATE_MODE=polling
+          AUTO_BIND_CHAT=true
+          KEYLESS_LLM=true
+          POLL_MANAGER_ONLY=true
+          MAX_ROUNDS=2
+          DEBATE_TIMEOUT=600
+          LOG_FILE=
+          PORT=8000
+          EOF
+          chmod 600 .env
+          echo "✅ كُتب .env ($(wc -l < .env) سطراً)"
+
+      - name: فحص الجاهزية
+        run: python verify_setup.py || echo "⚠️ تحذيرات فقط — نكمل"
+
+      - name: تشغيل البوت (حتى 5س 45د)
+        # 20700 ثانية = 5س45د — نترك هامشاً لخطوة إعادة الإطلاق
+        run: timeout --signal=INT 20700 python run.py || echo "⏹️ انتهت الدورة — إعادة إطلاق"
+
+      - name: إعادة إطلاق ذاتية (دورة جديدة)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "🔁 إطلاق دورة جديدة…"
+          gh workflow run bot-24-7.yml --ref "${GITHUB_REF_NAME}" || \
+            echo "⚠️ تعذّر الإطلاق الذاتي — الدورة المجدولة القادمة ستستأنف"

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from .config import Settings
 from .manager import Manager
@@ -29,7 +30,8 @@ log = logging.getLogger("poller")
 
 class LongPoller:
     def __init__(self, bot_key: str, telegram: TelegramBot, manager: Manager,
-                 cfg: Settings):
+                 cfg: Settings, store=None):
+        self.store = store or manager.store
         self.bot_key = bot_key
         self.tg = telegram
         self.manager = manager
@@ -39,11 +41,22 @@ class LongPoller:
         self._offset: int | None = None
         self.polls = 0
         self.failures = 0
+        self._started_at = time.time()
+        self._conflict_streak = 0
 
     async def start(self) -> None:
         if self._running:
             return
+        # عند تعدّد النسخ: نسخة واحدة فقط تستقبل التحديثات لكل بوت
+        if not await self.store.acquire_lock(f"poller:{self.bot_key}", ttl=90):
+            log.warning("[%s] نسخة أخرى تستقبل التحديثات — هذا المستقصي لن يبدأ",
+                        self.bot_key)
+            return
         self._running = True
+        # استئناف من آخر offset محفوظ (إعادة التشغيل لا تُعيد معالجة القديم)
+        saved = await self.store.get_offset(self.bot_key)
+        if saved is not None:
+            self._offset = saved
         # لا يمكن استخدام getUpdates مع webhook مفعّل — نلغيه أولاً
         try:
             await self.tg.delete_webhook()
@@ -73,6 +86,17 @@ class LongPoller:
                 backoff = 1.0  # نجاح → إعادة ضبط التأخير التصاعدي
                 for upd in updates:
                     self._offset = int(upd["update_id"]) + 1
+                    await self.store.set_offset(self.bot_key, self._offset)
+                    # تحديث قديم (قبل تشغيل الخدمة بأكثر من دقيقتين) → تجاهله،
+                    # لكن نبقى نلتقط أحداث العضوية لربط المجموعة
+                    msg_date = ((upd.get("message") or {}).get("date")
+                                or (upd.get("my_chat_member") or {}).get("date") or 0)
+                    is_membership = "my_chat_member" in upd or "chat_member" in upd
+                    if (msg_date and self._started_at - msg_date > 120
+                            and not is_membership):
+                        log.info("[%s] تجاهل تحديث قديم (%s)",
+                                 self.bot_key, (upd.get("message") or {}).get("text", "")[:30])
+                        continue
                     try:
                         await handle_update(self.manager, self.bot_key, upd)
                     except Exception as exc:  # noqa: BLE001
@@ -81,6 +105,14 @@ class LongPoller:
                 raise
             except TelegramError as exc:
                 self.failures += 1
+                if "terminated by other" in str(exc) or "Conflict" in str(exc):
+                    self._conflict_streak += 1
+                    wait = min(10 * self._conflict_streak, 120)
+                    log.warning("[%s] تعارض نسخ (%d) — انتظار %dث",
+                                self.bot_key, self._conflict_streak, wait)
+                    await asyncio.sleep(wait)
+                    continue
+                self._conflict_streak = 0
                 if self.failures >= self.cfg.poll_retry_max:
                     log.error("[%s] تجاوز %d فشلاً متتالياً — إيقاف الاستقصاء",
                               self.bot_key, self.failures)

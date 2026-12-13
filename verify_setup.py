@@ -175,11 +175,24 @@ async def main() -> int:
             print(f"{WARN} Redis غير متاح ({str(exc)[:60]}) — سيعمل بذاكرة مؤقتة")
             warnings.append("Redis غير متاح")
 
-        # 7) النموذج
-        if os.getenv("OPENAI_API_KEY", "").strip():
-            print(f"{OK} مفتاح النموذج موجود — ردود حقيقية من LLM")
+        # 7) النموذج — سلسلة مزوّدين
+        groq = os.getenv("GROQ_API_KEY", "").strip()
+        gem = os.getenv("GEMINI_API_KEY", "").strip()
+        oai = os.getenv("OPENAI_API_KEY", "").strip()
+        keyless = os.getenv("KEYLESS_LLM", "true").lower() in ("1", "true", "yes", "on")
+        if groq:
+            print(f"{OK} النموذج: Groq ({os.getenv('GROQ_MODEL','llama-3.3-70b-versatile')}) — سريع ومجاني")
+        elif gem:
+            print(f"{OK} النموذج: Gemini — طبقة مجانية")
+        elif oai:
+            print(f"{OK} النموذج: OpenAI")
+        elif keyless:
+            print(f"{WARN} لا يوجد مفتاح → سيُستخدم المزوّد المجاني بلا مفتاح "
+                  "(رد كل 45ث، نقاش ~4 دقائق)")
+            print("   💡 للحصول على سرعة 20× وجودة أعلى مجاناً: "
+                  "https://console.groq.com/keys ثم ضع GROQ_API_KEY في .env")
         else:
-            print(f"{WARN} OPENAI_API_KEY فارغ — سيعمل بالوضع التجريبي (قوالب)")
+            print(f"{WARN} لا يوجد أي مزوّد نموذج — ردود القوالب التجريبية")
             warnings.append("لا يوجد LLM")
 
     # الخلاصة

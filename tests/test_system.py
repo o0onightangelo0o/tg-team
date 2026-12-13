@@ -15,7 +15,8 @@ from orchestrator.store import InMemoryStore, build_store
 
 
 def cfg(**kw) -> Settings:
-    base = dict(openai_api_key="", redis_url="redis://127.0.0.1:1/0",
+    base = dict(openai_api_key="", keyless_llm=False,
+                redis_url="redis://127.0.0.1:1/0",
                 debate_timeout=20, max_rounds=2)
     base.update(kw)
     return Settings(**base)

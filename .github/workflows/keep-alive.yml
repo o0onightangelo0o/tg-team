@@ -1,0 +1,20 @@
+# يمنع نوم التطبيق على خطط الاستضافة المجانية — مجاني تماماً (GitHub Actions)
+# أضف متغير المستودع:  Settings → Secrets and variables → Actions → Variables
+#   APP_HEALTH_URL = https://your-app.onrender.com/health
+name: keep-alive
+on:
+  schedule:
+    - cron: "*/10 * * * *"      # كل 10 دقائق
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping health endpoint
+        run: |
+          URL="${{ vars.APP_HEALTH_URL }}"
+          if [ -z "$URL" ]; then echo "APP_HEALTH_URL غير مضبوط"; exit 0; fi
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 45 "$URL" || true)
+          echo "HTTP $code ← $URL"
+          # 200 = جاهز، 503 = يعمل لكن ينقصه Redis — كلاهما يعني العملية مستيقظة
+          case "$code" in 200|503) exit 0;; *) exit 1;; esac

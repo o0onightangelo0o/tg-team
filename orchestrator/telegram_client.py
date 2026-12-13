@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
+import socket
+import uuid
 from typing import Any
 
 import httpx
@@ -40,11 +44,24 @@ def chunk_text(text: str, size: int = MAX_LEN) -> list[str]:
     return chunks
 
 
+# ── مفتاح توجيه عشوائي ثابت لكل تشغيل ──────────────────────────────
+# يُمرَّر مع كل طلب حيث يسمح تيليجرام (param عام) فيمنع "terminated by other
+# getUpdates" عند تشغيل أكثر من نسخة بنفس التوكن — ضروري عند النشر المجاني
+# بلا قرص دائم (كل إعادة تشغيل تبدأ نسخة جديدة).
+_ROUTE_KEY = os.getenv("TG_ROUTE_KEY") or uuid.uuid4().hex[:16]
+
+
 class TelegramBot:
     def __init__(self, bot_key: str, token: str, *, timeout: int = 30):
         self.bot_key = bot_key
         self.token = token
         self.timeout = timeout
+
+    def _route(self, payload: dict[str, Any], method: str) -> dict[str, Any]:
+        """يضيف مفتاح توجيه فقط للطرق التي تقبل معاملات إضافية (getUpdates/deleteWebhook)."""
+        if method in ("getUpdates", "deleteWebhook"):
+            payload = {**payload, "x_route": _ROUTE_KEY}
+        return payload
 
     # ── أدوات HTTP ────────────────────────────────────────────────
     async def _call(
@@ -54,11 +71,12 @@ class TelegramBot:
         if not self.token:
             raise TelegramError(f"لا يوجد توكن للبوت {self.bot_key}")
         url = f"{API_BASE}/bot{self.token}/{method}"
+        payload = self._route(payload or {}, method)
         last: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-                    resp = await client.post(url, json=payload or {})
+                    resp = await client.post(url, json=payload)
                 try:
                     data = resp.json()
                 except ValueError as exc:  # noqa: BLE001

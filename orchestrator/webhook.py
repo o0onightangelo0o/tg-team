@@ -269,8 +269,17 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
             chat_id, "🛑 أُلغي النقاش." if ok else "لم أجد نقاشاً جارياً بهذا المعرّف.")
         return
 
-    # رسالة حرة في المجموعة → تُعامل كموضوع نقاش
+    # رسالة حرة في المجموعة → تُعامل كموضوع نقاش (إن كانت جدية بما يكفي)
     if is_group and not text.startswith("/"):
+        words = len(text.split())
+        if words < 3 and len(text) < 25:
+            await manager.help_bot.send_message(
+                chat_id,
+                "👋 مرحباً! أنا مدير فريق من 5 بوتات متخصصة.\n"
+                "اكتب موضوعاً كاملاً للنقاش، أو ابدأ بـ:\n"
+                "<code>/idea ما رأيكم في الربح من التسويق بالعمولة في 2026؟</code>",
+            )
+            return
         debate = await manager.start_debate(text, chat_id=chat_id, requester=sender_name)
         await manager.help_bot.send_message(
             chat_id, f"🚀 اعتبرتها موضوع نقاش <code>{debate.id}</code> — الفريق يعمل الآن.")
