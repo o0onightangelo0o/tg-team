@@ -8,7 +8,7 @@
       │
       ├─ ① المدير يجلب بيانات الذهب الحقيقية (Kraken → Gate → OKX)
       ├─ ② يختار الفريم الأنسب بنفسه (5m أو 15m حسب التقلب)
-      ├─ ③ يرسم الشارت (شموع + EMA + VWAP + RSI + مناطق) ويرسله للمجموعة
+      ├─ ③ يحدّث الشارت الحي المثبّت (رسالة واحدة تتحدّث كل دقيقة)
       ├─ ④ يحسب الاستراتيجيات الخمس آلياً على نفس البيانات
       ├─ ⑤ يفتح النقاش: كل محلل يشرح إشارته ويصوّت
       ├─ ⑥ يحسب الإجماع (بفيتو محلل التقلب)
@@ -94,6 +94,7 @@ GH_TOKEN=<personal-access-token> python setup_cloud.py \
 | `orchestrator/manager.py` | دورة التحليل الكاملة والقرار النهائي |
 | `orchestrator/agent_worker.py` | مشاركة كل محلل + تصويته في المجموعة |
 | `orchestrator/scheduler.py` | المجدول الساعي (24/7) |
+| `orchestrator/live_chart.py` | الشارت الحي: رسالة واحدة تتحدّث في مكانها + أزرار |
 | `orchestrator/app.py` | FastAPI + REST (`/api/market`, `/api/cycle`, `/api/decisions`) |
 | `orchestrator/avatars.py` + `set_identity.py` | توليد الصور الرمزية وتطبيق الهوية على تيليجرام |
 | `tests/test_gold.py` | 29 اختباراً لمنطق القرار بلا شبكة |
