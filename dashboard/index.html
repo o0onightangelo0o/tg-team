@@ -56,9 +56,27 @@
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <span class="pill" id="sched">⏰ —</span>
       <span class="pill" id="status">…</span>
+      <span class="pill" style="cursor:pointer" onclick="setTf('5')">5د</span>
+      <span class="pill" style="cursor:pointer" onclick="setTf('15')">15د</span>
+      <span class="pill" style="cursor:pointer" onclick="setTf('60')">1س</span>
       <button id="run" onclick="runCycle()">▶ دورة الآن</button>
     </div>
   </header>
+
+  <div class="card" style="padding:8px;margin-bottom:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 8px">
+      <div class="lbl" style="margin:0">شارت الذهب الحي — XAUUSD (TradingView · OANDA)</div>
+      <a href="https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD" target="_blank"
+         rel="noopener" style="color:var(--gold);font-size:12px;text-decoration:none">فتح بحجم كامل ↗</a>
+    </div>
+    <iframe id="tv-chart" title="XAUUSD" style="width:100%;height:460px;border:0;border-radius:10px"
+      src="https://s.tradingview.com/widgetembed/?symbol=OANDA%3AXAUUSD&interval=5&theme=dark&style=1&locale=ar&hide_side_toolbar=0&allow_symbol_change=1&save_image=0&withdateranges=1&studies=%5B%22RSI%40tv-basicstudies%22%2C%22MAExp%40tv-basicstudies%22%5D&overrides=%7B%22paneProperties.background%22%3A%22%230b1117%22%2C%22paneProperties.backgroundType%22%3A%22solid%22%7D"
+      allowfullscreen></iframe>
+    <div class="lbl" style="padding:6px 8px 0">
+      هذا شارت TradingView الرسمي (مجاني، بلا حساب). شارت البوت المرسل في تيليجرام
+      يُرسم من نفس السعر المرجعي مع مستويات الصفقة.
+    </div>
+  </div>
 
   <div class="decision d-none" id="decision">
     <div class="lbl">آخر قرار</div>
@@ -195,6 +213,11 @@ async function runCycle(){
     await loadDecisions(); await loadHealth();
   }catch(e){ alert('تعذّر تشغيل الدورة'); }
   b.disabled = false; b.textContent = '▶ دورة الآن';
+}
+
+function setTf(tf){
+  const f = document.getElementById('tv-chart');
+  f.src = f.src.replace(/interval=\d+/, 'interval='+tf);
 }
 
 loadMarket(); loadDecisions(); loadHealth();
