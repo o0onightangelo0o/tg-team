@@ -26,6 +26,7 @@ from .config import DASHBOARD_DIR, settings
 from .llm import LLMClient
 from .manager import Manager
 from .poller import LongPoller
+from .live_chart import LiveChart
 from .scheduler import HourlyScheduler
 from .roles import AGENTS_BY_KEY, DEBATE_ORDER
 from .store import build_store
@@ -78,6 +79,11 @@ async def lifespan(app: FastAPI):
     scheduler = HourlyScheduler(manager, cfg)
     await scheduler.start()
 
+    # ── الشارت الحي: رسالة واحدة تتحدّث في مكانها كل دقيقة ──────────
+    live = LiveChart(manager, cfg)
+    manager.live = live          # يصل عبر /webhook للأزرار
+    await live.start()
+
     # ── استقبال التحديثات ────────────────────────────────────────────
     pollers: dict[str, LongPoller] = {}
     if cfg.update_mode == "polling":
@@ -115,6 +121,7 @@ async def lifespan(app: FastAPI):
     app.state.llm = llm
     app.state.pollers = pollers
     app.state.scheduler = scheduler
+    app.state.live = live
 
     # ملخص جاهزية عند الإقلاع
     if cfg.missing_tokens:
@@ -129,6 +136,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("⏹️ إيقاف نظيف…")
+        await live.stop()
         await scheduler.stop()
         for p in pollers.values():
             await p.stop()
@@ -164,7 +172,9 @@ async def health(request: Request) -> dict[str, Any]:
         "pollers": {k: p.status() for k, p in pollers.items()},
         "stats": mgr.stats,
         "gold": {"symbol": settings.gold_symbol,
-                 "scheduler": request.app.state.scheduler.status()},
+                 "scheduler": request.app.state.scheduler.status(),
+                 "live_chart": getattr(request.app.state, "live", None).status()
+                 if getattr(request.app.state, "live", None) else None},
         "agents": mgr.roster(),
     }
 
@@ -221,6 +231,34 @@ async def run_cycle(payload: CycleRequest, request: Request,
     asyncio.create_task(_bg(), name="api-cycle")
     return {"started": True, "chat_id": chat,
             "note": "الدورة تعمل الآن — تابعها عبر /api/decisions"}
+
+
+@app.get("/api/chart.png")
+async def chart_png(request: Request, tf: str = Query(default="5m"),
+                    limit: int = Query(default=110, le=200)) -> Response:
+    """صورة الشارت الحي — تُولَّد عند كل طلب، فاللوحة تُظهر آخر سعر دائماً."""
+    from fastapi.responses import Response as _R
+    st = request.app.state
+    snap = await st.manager.feed.snapshot()
+    tf = tf if tf in ("1m", "5m", "15m") else "5m"
+    from .chart import render_chart
+    png = await asyncio.to_thread(
+        render_chart, snap.series_for(tf), timeframe=tf, source=snap.source,
+        zones={"supply": snap.swing_highs, "demand": snap.swing_lows,
+               "vwap": snap.vwap},
+        title_ar="شارت حي", price=snap.price, last_n=limit)
+    return _R(content=png, media_type="image/png",
+              headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/chart/refresh")
+async def chart_refresh(request: Request) -> dict[str, Any]:
+    """يحدّث الشارت الحي فوراً (في نفس الرسالة)."""
+    live = getattr(request.app.state, "live", None)
+    if not live:
+        raise HTTPException(404, "الشارت الحي غير مفعّل")
+    ok = await live.tick(force=True)
+    return {"updated": ok, **live.status()}
 
 
 @app.get("/api/cycle/status")

@@ -106,6 +106,40 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
         log.error("لا يوجد توكن بوت للرد — تجاهل التحديث (%s)", bot_key)
         return
 
+    # ══ أزرار الشارت الحي ══
+    cq = update.get("callback_query")
+    if cq and bot_key == "manager":
+        data = (cq.get("data") or "").strip()
+        live = getattr(manager, "live", None)
+        cq_id = cq.get("id")
+        try:
+            if data == "btn:price" and live:
+                txt = await live.now_price(reply=False)
+                try:
+                    await manager.help_bot._call(  # noqa: SLF001
+                        "answerCallbackQuery",
+                        {"callback_query_id": cq_id, "text": txt.split("\n")[0]
+                         .replace("<b>", "").replace("</b>", ""),
+                         "show_alert": True})
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            if data.startswith("chart:") and live:
+                arg = data.split(":", 1)[1]
+                if arg == "refresh":
+                    await live.tick(force=True)
+                else:
+                    await live.set_timeframe(arg)
+                try:
+                    await manager.help_bot._call(  # noqa: SLF001
+                        "answerCallbackQuery",
+                        {"callback_query_id": cq_id, "text": "تم التحديث ✅"})
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            log.warning("فشل زر الشارت: %s", str(exc)[:100])
+        return
+
     # ══ حدث عضوية: أُضيف المدير إلى مجموعة → ربط تلقائي ══
     mcm = update.get("my_chat_member")
     if mcm and bot_key == "manager":

@@ -65,7 +65,16 @@
 
   <div class="card" style="padding:8px;margin-bottom:14px">
     <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 8px">
-      <div class="lbl" style="margin:0">شارت الذهب الحي — XAUUSD (TradingView · OANDA)</div>
+      <div class="lbl" style="margin:0">📈 الشارت الحي (نفس شارت تيليجرام — يُحدَّث كل 30 ثانية)</div>
+      <span class="pill" id="live-stamp">—</span>
+    </div>
+    <img id="live-chart" alt="XAUUSD live chart" style="width:100%;border-radius:10px;display:block"
+         src="/api/chart.png?ts=0">
+  </div>
+
+  <div class="card" style="padding:8px;margin-bottom:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 8px">
+      <div class="lbl" style="margin:0">شارت TradingView — XAUUSD (OANDA · تفاعلي)</div>
       <a href="https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD" target="_blank"
          rel="noopener" style="color:var(--gold);font-size:12px;text-decoration:none">فتح بحجم كامل ↗</a>
     </div>
@@ -214,6 +223,15 @@ async function runCycle(){
   }catch(e){ alert('تعذّر تشغيل الدورة'); }
   b.disabled = false; b.textContent = '▶ دورة الآن';
 }
+
+function refreshLive(){
+  const img = document.getElementById('live-chart');
+  const ts = Date.now();
+  img.src = '/api/chart.png?ts=' + ts;
+  document.getElementById('live-stamp').textContent =
+    new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'}) + ' UTC+0';
+}
+setInterval(refreshLive, 30000);
 
 function setTf(tf){
   const f = document.getElementById('tv-chart');

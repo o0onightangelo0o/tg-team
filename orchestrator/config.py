@@ -106,6 +106,10 @@ class Settings:
     # تعليق المدير بالنموذج (يستهلك ردّاً إضافياً؛ السبب الحتمي كافٍ افتراضياً)
     manager_comment_llm: bool = field(
         default_factory=lambda: _env_bool("MANAGER_COMMENT_LLM", False))
+    # شارت حي يتحدّث في مكانه (رسالة واحدة مثبّتة) — لا صور جديدة كل مرة
+    live_chart: bool = field(default_factory=lambda: _env_bool("LIVE_CHART", True))
+    live_chart_interval: int = field(
+        default_factory=lambda: _env_int("LIVE_CHART_INTERVAL", 60))
     # تثبيت رسالة الصفقة في أعلى المجموعة تلقائياً
     pin_trade: bool = field(default_factory=lambda: _env_bool("PIN_TRADE", True))
     auto_cycle: bool = field(default_factory=lambda: _env_bool("AUTO_CYCLE", True))

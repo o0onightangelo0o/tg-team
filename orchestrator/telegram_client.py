@@ -79,8 +79,15 @@ class TelegramBot:
                 async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
                     if files:
                         # multipart: الحقول النصية + الملف (الشكل الذي يطلبه تيليجرام)
-                        data = {k: (v if isinstance(v, str) else str(v))
-                                for k, v in payload.items()}
+                        import json as _j
+                        data = {}
+                        for k, v in payload.items():
+                            if isinstance(v, str):
+                                data[k] = v
+                            elif isinstance(v, (dict, list)):
+                                data[k] = _j.dumps(v, ensure_ascii=False)
+                            else:
+                                data[k] = str(v)
                         resp = await client.post(url, data=data, files=files)
                     else:
                         resp = await client.post(url, json=payload)
@@ -117,6 +124,7 @@ class TelegramBot:
         reply_to: int | None = None,
         thread_id: int | None = None,
         disable_preview: bool = True,
+        buttons: list[list[dict]] | None = None,
     ) -> list[dict]:
         results: list[dict] = []
         for chunk in chunk_text(text):
@@ -133,6 +141,8 @@ class TelegramBot:
                 reply_to = None  # الرد على الجزء الأول فقط
             if thread_id:
                 payload["message_thread_id"] = thread_id
+            if buttons:
+                payload["reply_markup"] = {"inline_keyboard": buttons}
             try:
                 results.append(await self._call("sendMessage", payload))
             except TelegramError as exc:
@@ -144,15 +154,44 @@ class TelegramBot:
 
     # ── إرسال صورة (الشارت) ───────────────────────────────────────
     async def send_photo(self, chat_id: str | int, png: bytes,
-                         caption: str = "", *, filename: str = "chart.png") -> dict:
-        payload = {"chat_id": chat_id, "caption": caption[:1024],
-                   "parse_mode": "HTML"}
+                         caption: str = "", *, filename: str = "chart.png",
+                         buttons: list[list[dict]] | None = None) -> dict:
+        payload: dict[str, Any] = {"chat_id": chat_id, "caption": caption[:1024],
+                                   "parse_mode": "HTML"}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
         try:
             return await self._call("sendPhoto", payload, files={
                 "photo": (filename, png, "image/png")})
         except TelegramError as exc:
             log.warning("فشل إرسال الصورة (%s) — إرسال النص فقط", exc)
             raise
+
+    # ── تعديل وسائط رسالة قائمة (تحديث الشارت الحي في مكانه) ──────
+    async def edit_photo(self, chat_id: str | int, message_id: int, png: bytes,
+                         caption: str = "", *, filename: str = "chart.png",
+                         buttons: list[list[dict]] | None = None) -> dict:
+        """
+        يستبدل صورة رسالة قائمة بصورة جديدة بنفس المعرّف — لا رسالة جديدة،
+        لا إزعاج، والرسالة المثبّتة تبقى في مكانها. هذا ما يجعل الشارت حياً.
+        """
+        import json as _json
+        media: dict[str, Any] = {"type": "photo", "media": "attach://photo_file",
+                                 "parse_mode": "HTML", "caption": caption[:1024]}
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id,
+                                   "media": _json.dumps(media)}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        return await self._call("editMessageMedia", payload,
+                                files={"photo_file": (filename, png, "image/png")})
+
+    async def edit_caption(self, chat_id: str | int, message_id: int,
+                           caption: str, *, buttons: list[list[dict]] | None = None) -> dict:
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id,
+                                   "caption": caption[:1024], "parse_mode": "HTML"}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        return await self._call("editMessageCaption", payload)
 
     # ── تثبيت الرسائل (صفقة الساعة) ───────────────────────────────
     async def pin_chat_message(self, chat_id: str | int, message_id: int,

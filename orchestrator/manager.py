@@ -210,18 +210,16 @@ class Manager:
             f"➖➖➖➖➖➖➖➖\n"
             f"<i>المحللون الخمسة يعملون الآن باستراتيجياتهم…</i>"
         )
-        try:
-            png = await asyncio.to_thread(
-                render_chart, snap.series_for(tf),
-                timeframe=tf, source=snap.source,
-                zones={"supply": snap.swing_highs, "demand": snap.swing_lows},
-                title_ar=f"دورة {hour} UTC — {snap.session.split('—')[0].strip()}",
-                price=snap.price,
-            )
-            await self.tg.send_photo(chat_id, png, caption)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("تعذّر إرسال الشارت (%s) — إرسال النص فقط", str(exc)[:100])
-            await self._safe_send(chat_id, caption)
+        # الشارت لم يعد صورة منفصلة: الشارت الحي المثبّت يتحدّث في مكانه.
+        # نُبقي العنوان النصي فقط (بلا صورة جديدة كل ساعة).
+        live = getattr(self, "live", None)
+        if live is not None:
+            live.timeframe = tf if tf in ("1m", "5m", "15m") else live.timeframe
+            try:
+                await live.tick(force=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر تحديث الشارت الحي (%s)", str(exc)[:90])
+        await self._safe_send(chat_id, caption)
 
     # ══════════════════════════════════════════════════════════════
     #  ④ النقاش بين المحللين
