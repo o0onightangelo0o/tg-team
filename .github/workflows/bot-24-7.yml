@@ -90,7 +90,21 @@ jobs:
 
       - name: تشغيل البوت (حتى 5س 45د)
         # 20700 ثانية = 5س45د — نترك هامشاً لخطوة إعادة الإطلاق
-        run: timeout --signal=INT 20700 python run.py || echo "⏹️ انتهت الدورة — إعادة إطلاق"
+        run: |
+          echo "═══ إثبات الاتصال (يُطبع قبل التشغيل) ═══"
+          python - <<'PY'
+          import asyncio, httpx, os
+          async def main():
+              async with httpx.AsyncClient(timeout=15) as cl:
+                  r = await cl.post(f"https://api.telegram.org/bot{os.environ['MANAGER_TOKEN']}/getMe")
+                  d = r.json()
+                  print("getMe:", d.get("ok"), d.get("result", {}).get("username"))
+          asyncio.run(main())
+          PY
+          echo "═══ بدء التشغيل الدائم ═══"
+          timeout --signal=INT 20700 python run.py || echo "⏹️ انتهت الدورة — إعادة إطلاق"
+        env:
+          MANAGER_TOKEN: ${{ secrets.MANAGER_TOKEN }}
 
       - name: إعادة إطلاق ذاتية (دورة جديدة)
         if: always()
