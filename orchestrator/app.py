@@ -199,12 +199,36 @@ async def agents(request: Request) -> list[dict]:
 
 
 @app.post("/api/cycle")
-async def run_cycle(payload: CycleRequest, request: Request) -> dict[str, Any]:
-    """يشغّل دورة تحليل سكالب كاملة الآن ويُعيد القرار."""
+async def run_cycle(payload: CycleRequest, request: Request,
+                    wait: bool = Query(default=False)) -> dict[str, Any]:
+    """
+    يشغّل دورة سكالب كاملة الآن.
+      wait=false (افتراضي): يبدأها في الخلفية ويعيد فوراً — للوحة والمكالمات السريعة.
+      wait=true: ينتظر القرار ويعيده كاملاً (قد يستغرق 4–6 دقائق).
+    """
     mgr: Manager = request.app.state.manager
-    d = await mgr.run_cycle(payload.chat_id or settings.debate_chat_id,
-                            trigger="api", timeframe=payload.timeframe or "")
-    return d.as_dict()
+    chat = payload.chat_id or settings.debate_chat_id
+    if wait:
+        d = await mgr.run_cycle(chat, trigger="api", timeframe=payload.timeframe or "")
+        return {**d.as_dict(), "completed": True}
+
+    async def _bg() -> None:
+        try:
+            await mgr.run_cycle(chat, trigger="api", timeframe=payload.timeframe or "")
+        except Exception:  # noqa: BLE001
+            pass
+
+    asyncio.create_task(_bg(), name="api-cycle")
+    return {"started": True, "chat_id": chat,
+            "note": "الدورة تعمل الآن — تابعها عبر /api/decisions"}
+
+
+@app.get("/api/cycle/status")
+async def cycle_status(request: Request) -> dict[str, Any]:
+    mgr: Manager = request.app.state.manager
+    locked = mgr._cycle_lock.locked()  # noqa: SLF001
+    return {"running": locked, "stats": mgr.stats,
+            "last": mgr.history[-1].as_dict() if mgr.history else None}
 
 
 @app.get("/api/decisions")
