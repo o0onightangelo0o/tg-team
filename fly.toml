@@ -1,6 +1,6 @@
 # نشر على Fly.io — بديل سحابي يعمل 24/7 بلا سيرفر تديره
-#   fly launch --no-deploy   ثم:  fly secrets set MANAGER_TOKEN=... STRATEGIST_TOKEN=... \
-#        CONTENT_TOKEN=... TECH_TOKEN=... MARKETER_TOKEN=... FINANCE_TOKEN=... \
+#   fly launch --no-deploy   ثم:  fly secrets set MANAGER_TOKEN=... STRUCTURE_TOKEN=... \
+#        LIQUIDITY_TOKEN=... TREND_TOKEN=... MOMENTUM_TOKEN=... VOLATILITY_TOKEN=... \
 #        DEBATE_CHAT_ID=-100... OPENAI_API_KEY=... UPDATE_MODE=polling
 #   fly deploy
 # ملاحظة: Redis يُنشأ بـ  fly redis create   ثم ضع الرابط في REDIS_URL

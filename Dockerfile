@@ -6,7 +6,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# مستخدم غير جذري (أفضل أمنياً للتشغيل الدائم)
+# متطلبات نظام: خط عربي + HarfBuzz لتشكيل العربية في الشارت (Pillow/raqm)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libraqm0 libfribidi0 libharfbuzz0b fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN useradd -m -u 10001 botuser
 
 COPY requirements.txt .
