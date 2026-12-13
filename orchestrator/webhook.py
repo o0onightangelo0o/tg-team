@@ -207,7 +207,9 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
             f"ATR(5m) {snap.atr_5m:.2f}$ · RSI(5m) {snap.rsi_5m:.1f}\n"
             f"EMA9 {snap.ema9:,.2f} · EMA21 {snap.ema21:,.2f} · EMA50 {snap.ema50:,.2f}\n"
             f"VWAP {snap.vwap:,.2f} · بنية 5m: {snap.structure()}\n"
-            f"المصدر: {snap.source}\n{snap.session}",
+            f"💹 السعر: {snap.quote_source or snap.source}"
+            + (f" · شموع {snap.source}" if snap.source != snap.quote_source else "")
+            + f"\n{snap.session}",
         )
         return
 

@@ -63,6 +63,7 @@ jobs:
           CYCLE_MINUTE=2
           CYCLE_TIMEFRAME=auto
           MANAGER_COMMENT_LLM=false
+          PIN_TRADE=true
           LOG_FILE=
           PORT=8000
           EOF

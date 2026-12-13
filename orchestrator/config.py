@@ -106,6 +106,8 @@ class Settings:
     # تعليق المدير بالنموذج (يستهلك ردّاً إضافياً؛ السبب الحتمي كافٍ افتراضياً)
     manager_comment_llm: bool = field(
         default_factory=lambda: _env_bool("MANAGER_COMMENT_LLM", False))
+    # تثبيت رسالة الصفقة في أعلى المجموعة تلقائياً
+    pin_trade: bool = field(default_factory=lambda: _env_bool("PIN_TRADE", True))
     auto_cycle: bool = field(default_factory=lambda: _env_bool("AUTO_CYCLE", True))
     cycle_minute: int = field(default_factory=lambda: _env_int("CYCLE_MINUTE", 2))
     cycle_timeframe: str = field(default_factory=lambda: _env("CYCLE_TIMEFRAME", "auto"))

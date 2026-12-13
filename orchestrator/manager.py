@@ -369,6 +369,8 @@ class Manager:
                                d: TradeDecision, tf: str) -> None:
         if not (self.tg and chat_id and self.cfg.broadcast_to_group):
             return
+        if not self.cfg.pin_trade:
+            return
 
         # صفقة ⇒ شارت بمستوياتها + بطاقة تُثبَّت
         if d.trade:
