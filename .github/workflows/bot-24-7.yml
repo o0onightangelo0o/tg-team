@@ -71,20 +71,6 @@ jobs:
           chmod 600 .env
           echo "✅ كُتب .env ($(wc -l < .env) سطراً)"
 
-      - name: تشخيص (DIAG)
-        run: |
-          python - <<'PY'
-          import os
-          for k in ("MANAGER_TOKEN","STRATEGIST_TOKEN","DEBATE_CHAT_ID","GROQ_API_KEY"):
-              v=os.getenv(k,"")
-              print(f"  {k}: len={len(v)} prefix={v[:6] if v else '(فارغ)'}")
-          PY
-        env:
-          MANAGER_TOKEN: ${{ secrets.MANAGER_TOKEN }}
-          STRATEGIST_TOKEN: ${{ secrets.STRATEGIST_TOKEN }}
-          DEBATE_CHAT_ID: ${{ secrets.DEBATE_CHAT_ID }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-
       - name: فحص الجاهزية
         run: python verify_setup.py || echo "⚠️ تحذيرات فقط — نكمل"
 
