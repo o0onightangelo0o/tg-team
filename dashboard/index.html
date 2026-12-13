@@ -1,353 +1,206 @@
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>منسّق بوتات تيليجرام — فريق الربح من الإنترنت</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🏛️ مكتب الذهب — XAUUSD</title>
 <style>
   :root{
-    --bg:#0b1020; --bg2:#111931; --card:#151d35; --card2:#1a2340;
-    --line:#25304f; --txt:#e8edf9; --dim:#8b98b8; --acc:#4f8cff;
-    --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --gold:#fbbf24;
+    --bg:#0b0e14; --panel:#121722; --panel2:#171d2b; --line:#232c3d;
+    --gold:#f5c451; --green:#2ee08c; --red:#ff5a6e; --dim:#8b96ab; --txt:#e8edf6;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{
-    font-family:'Segoe UI',Tahoma,system-ui,-apple-system,sans-serif;
-    background:radial-gradient(1200px 600px at 80% -10%,#1a2a5c 0%,transparent 60%),
-               radial-gradient(900px 500px at 10% 110%,#123 0%,transparent 55%),var(--bg);
-    color:var(--txt);min-height:100vh;padding:22px;line-height:1.65;
-  }
-  .wrap{max-width:1280px;margin:0 auto}
-  header{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;
-    padding:18px 22px;background:linear-gradient(135deg,#17203c,#101736);
-    border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 40px #0008}
-  .brand{display:flex;gap:14px;align-items:center}
-  .logo{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;font-size:23px;
-    background:linear-gradient(135deg,#4f8cff,#8b5cf6);box-shadow:0 6px 20px #4f8cff55}
-  h1{font-size:19px;font-weight:700;letter-spacing:.2px}
-  .sub{font-size:12.5px;color:var(--dim)}
-  .badges{display:flex;gap:8px;flex-wrap:wrap}
-  .badge{font-size:11.5px;padding:5px 11px;border-radius:999px;border:1px solid var(--line);
-    background:#0e1730;color:var(--dim);display:flex;gap:6px;align-items:center}
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
-  .dot.off{background:var(--warn);box-shadow:0 0 8px var(--warn)}
-
-  .grid{display:grid;grid-template-columns:1fr 340px;gap:18px;margin-top:18px}
-  @media(max-width:980px){.grid{grid-template-columns:1fr}}
-
-  .panel{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
-  .panel h2{font-size:14px;color:var(--dim);font-weight:600;margin-bottom:12px;
-    display:flex;align-items:center;gap:8px;text-transform:none}
-
-  .inputrow{display:flex;gap:10px;flex-wrap:wrap}
-  input[type=text]{flex:1;min-width:240px;background:#0d1428;border:1px solid var(--line);
-    color:var(--txt);padding:13px 15px;border-radius:11px;font-size:14px;font-family:inherit}
-  input[type=text]:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px #4f8cff22}
-  button{background:linear-gradient(135deg,#4f8cff,#6366f1);color:#fff;border:none;
-    padding:13px 22px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer;
-    font-family:inherit;transition:.18s;white-space:nowrap}
-  button:hover{transform:translateY(-1px);box-shadow:0 8px 22px #4f8cff44}
-  button:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
-  button.ghost{background:#0d1428;border:1px solid var(--line);color:var(--dim);font-weight:500;
-    padding:9px 14px;font-size:12.5px}
-
-  .agents{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:14px}
-  .agent{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px;
-    transition:.25s;position:relative;overflow:hidden}
-  .agent::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,#4f8cff18,transparent);
-    transform:translateX(-100%);transition:.6s}
-  .agent.active{border-color:var(--acc);box-shadow:0 0 0 2px #4f8cff22}
-  .agent.active::after{transform:translateX(100%)}
-  .agent.done{border-color:#22c55e44}
-  .agent .an{font-size:13px;font-weight:600;display:flex;gap:7px;align-items:center}
-  .agent .at{font-size:11px;color:var(--dim);margin-top:3px}
-  .agent .ast{font-size:10.5px;margin-top:8px;color:var(--dim)}
-
-  .stream{margin-top:16px;display:flex;flex-direction:column;gap:12px;max-height:620px;overflow-y:auto;
-    padding-left:4px}
-  .stream::-webkit-scrollbar{width:6px}
-  .stream::-webkit-scrollbar-thumb{background:#2a3559;border-radius:3px}
-  .msg{background:var(--card2);border:1px solid var(--line);border-right:3px solid var(--acc);
-    border-radius:12px;padding:14px 16px;animation:in .35s ease}
-  @keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-  .msg.manager{border-right-color:var(--gold);background:linear-gradient(135deg,#1d1a12,#191d33)}
-  .msg .mh{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:7px}
-  .msg .mt{font-weight:700;font-size:13.5px}
-  .msg .mr{font-size:10.5px;color:var(--dim);background:#0d1428;padding:3px 9px;border-radius:999px;border:1px solid var(--line)}
-  .hl{font-size:13.5px;color:#cfd9f5;margin-bottom:8px;font-weight:600}
-  ol.pts{padding-inline-start:20px;font-size:12.7px;color:#b9c5e2}
-  ol.pts li{margin-bottom:5px}
-  .metrics{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
-  .met{background:#0d1428;border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:11px}
-  .met b{color:var(--gold)}
-  .rec{font-size:12.5px;margin-top:10px;padding:9px 12px;background:#0f2a1c;border:1px solid #22c55e33;
-    border-radius:9px;color:#a7e6c1}
-  .foot{margin-top:9px;font-size:11px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap}
-
-  .vote{margin-top:8px}
-  .vrow{display:flex;align-items:center;gap:9px;font-size:12px;margin-bottom:7px}
-  .vname{width:78px;color:var(--dim);font-size:11.5px}
-  .bar{flex:1;height:7px;background:#0d1428;border-radius:4px;overflow:hidden}
-  .bar i{display:block;height:100%;border-radius:4px;transition:width .6s}
-  .tally{display:flex;gap:8px;margin-top:10px;font-size:11.5px}
-  .tally span{flex:1;text-align:center;padding:6px;border-radius:8px;background:#0d1428;border:1px solid var(--line)}
-  .tally .y{color:var(--ok);border-color:#22c55e44}
-  .tally .n{color:var(--bad);border-color:#ef444444}
-  .tally .a{color:var(--warn);border-color:#f59e0b44}
-
-  .status{font-size:12px;color:var(--dim);margin-top:12px;text-align:center}
-  .verdict{margin-top:12px;padding:12px;border-radius:10px;background:linear-gradient(135deg,#2a2010,#151d35);
-    border:1px solid #fbbf2444;font-size:12.5px}
-  .verdict b{color:var(--gold)}
-  .empty{text-align:center;color:var(--dim);font-size:13px;padding:40px 10px}
-  .pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--acc);
-    animation:p 1.2s infinite}
-  @keyframes p{0%,100%{opacity:.3;transform:scale(.8)}50%{opacity:1;transform:scale(1.15)}}
-  .hint{font-size:11.5px;color:var(--dim);margin-top:10px;line-height:1.7}
-  .hint code{background:#0d1428;padding:2px 6px;border-radius:5px;color:#8fb8ff;font-size:11px}
+  body{background:var(--bg);color:var(--txt);font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
+       padding:18px;line-height:1.6}
+  .wrap{max-width:1080px;margin:0 auto}
+  header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;
+         gap:10px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:18px}
+  h1{font-size:22px;color:var(--gold);display:flex;align-items:center;gap:8px}
+  .pill{background:var(--panel2);border:1px solid var(--line);border-radius:999px;
+        padding:4px 12px;font-size:12px;color:var(--dim)}
+  .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .big{font-size:34px;font-weight:700;color:var(--gold);letter-spacing:-1px}
+  .lbl{font-size:12px;color:var(--dim);margin-bottom:2px}
+  .row{display:flex;justify-content:space-between;padding:5px 0;font-size:14px;
+       border-bottom:1px dashed rgba(255,255,255,.05)}
+  .row:last-child{border:0}
+  .buy{color:var(--green)} .sell{color:var(--red)} .wait{color:var(--dim)}
+  .analyst{display:flex;gap:10px;align-items:flex-start;padding:10px 0;
+           border-bottom:1px dashed rgba(255,255,255,.06)}
+  .analyst:last-child{border:0}
+  .analyst .ico{font-size:20px}
+  .analyst .nm{font-weight:600;font-size:14px}
+  .analyst .st{font-size:12px;color:var(--dim)}
+  .chip{font-size:11px;border-radius:8px;padding:2px 8px;border:1px solid currentColor}
+  .decision{text-align:center;padding:20px;border-radius:14px;margin-bottom:14px}
+  .d-trade{background:linear-gradient(160deg,#14261d,#0f1b16);border:1px solid #1e4b34}
+  .d-none{background:linear-gradient(160deg,#2a1b1f,#1a1114);border:1px solid #4b2330}
+  .levels{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-top:14px}
+  .lv{background:rgba(0,0,0,.25);border-radius:10px;padding:8px}
+  .lv b{display:block;font-size:17px}
+  button{background:var(--gold);color:#111;border:0;border-radius:10px;padding:9px 18px;
+         font-weight:700;cursor:pointer;font-family:inherit;font-size:14px}
+  button:disabled{opacity:.5;cursor:wait}
+  .bar{height:8px;border-radius:6px;background:#1d2434;overflow:hidden;margin-top:6px}
+  .bar > i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),#ff9d3d)}
+  footer{color:var(--dim);font-size:12px;text-align:center;margin-top:22px;
+         border-top:1px solid var(--line);padding-top:12px}
+  .mono{font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div class="brand">
-      <div class="logo">🎛️</div>
-      <div>
-        <h1>منسّق بوتات تيليجرام</h1>
-        <div class="sub">فريق من 5 بوتات متخصصة · نقاش + تصويت + قرار نهائي</div>
-      </div>
-    </div>
-    <div class="badges">
-      <div class="badge"><span class="dot" id="dotNet"></span><span id="netTxt">جارٍ الاتصال</span></div>
-      <div class="badge" id="llmBadge">النموذج: —</div>
-      <div class="badge" id="storeBadge">التخزين: —</div>
+    <h1>🏛️ مكتب الذهب <span class="pill">XAUUSD · سكالبينج</span></h1>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span class="pill" id="sched">⏰ —</span>
+      <span class="pill" id="status">…</span>
+      <button id="run" onclick="runCycle()">▶ دورة الآن</button>
     </div>
   </header>
 
-  <div class="grid">
-    <div>
-      <div class="panel">
-        <h2>📌 اطرح موضوعاً على الفريق</h2>
-        <div class="inputrow">
-          <input type="text" id="topic" placeholder="ما رأيكم في الربح من التسويق بالعمولة في 2026؟">
-          <button id="go">تشغيل النقاش ▶</button>
-        </div>
-        <div class="agents" id="agents"></div>
-        <div class="hint">
-          المدير يوجّه الأدوار بالترتيب: تحليل السوق 📊 ← زوايا المحتوى ✍️ ← الأدوات 🛠️ ←
-          خطة النشر 📣 ← الأرقام 💰، ثم تصويت داخلي (Majority Vote) وقرار نهائي.
-        </div>
-      </div>
+  <div class="decision d-none" id="decision">
+    <div class="lbl">آخر قرار</div>
+    <div id="d-title" style="font-size:26px;font-weight:700">—</div>
+    <div id="d-reason" style="color:var(--dim);font-size:14px;margin-top:6px"></div>
+    <div class="levels" id="d-levels"></div>
+  </div>
 
-      <div class="panel" style="margin-top:16px">
-        <h2>🗣️ سجل النقاش المباشر</h2>
-        <div class="stream" id="stream">
-          <div class="empty">لا يوجد نقاش بعد — اكتب موضوعاً واضغط «تشغيل النقاش».</div>
-        </div>
-        <div class="status" id="status"></div>
-      </div>
+  <div class="grid" style="margin-bottom:14px">
+    <div class="card">
+      <div class="lbl">سعر الذهب</div>
+      <div class="big mono" id="price">—</div>
+      <div class="row"><span>السبريد</span><b id="spread">—</b></div>
+      <div class="row"><span>ATR (5m)</span><b id="atr">—</b></div>
+      <div class="row"><span>RSI (5m)</span><b id="rsi">—</b></div>
+      <div class="row"><span>VWAP</span><b id="vwap">—</b></div>
+      <div class="row"><span>بنية 5m</span><b id="structure">—</b></div>
+      <div class="row"><span>المصدر</span><b id="source" style="font-size:12px">—</b></div>
     </div>
 
-    <div>
-      <div class="panel">
-        <h2>🗳️ التصويت الداخلي</h2>
-        <div id="votes"><div class="empty" style="padding:20px 0">في انتظار النقاش…</div></div>
-      </div>
-      <div class="panel" style="margin-top:16px">
-        <h2>⚖️ القرار النهائي للمدير</h2>
-        <div id="final"><div class="empty" style="padding:20px 0">لم يصدر قرار بعد.</div></div>
-      </div>
-      <div class="panel" style="margin-top:16px">
-        <h2>🧩 الأدوار</h2>
-        <div class="hint">
-          <div>📊 <b>المحلل</b> — أسواق وترندات وفجوات</div>
-          <div>✍️ <b>صانع المحتوى</b> — زوايا وسكريبتات</div>
-          <div>🛠️ <b>الخبير التقني</b> — أدوات وتتبع وأتمتة</div>
-          <div>📣 <b>المسوق</b> — قنوات ونمو وبرامج أفلييت</div>
-          <div>💰 <b>المحاسب</b> — تكاليف وعوائد ونقطة تعادل</div>
-        </div>
-      </div>
+    <div class="card">
+      <div class="lbl">المحللون الخمسة</div>
+      <div id="analysts" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <div class="lbl">الجلسة والأداء</div>
+      <div style="font-size:13px;margin:8px 0;color:var(--gold)" id="session">—</div>
+      <div class="row"><span>دورات</span><b id="s-rounds">—</b></div>
+      <div class="row"><span>صفقات</span><b id="s-trades" class="buy">—</b></div>
+      <div class="row"><span>لا تداول</span><b id="s-none">—</b></div>
+      <div class="lbl" style="margin-top:12px">نسبة إصدار الصفقات</div>
+      <div class="bar"><i id="s-bar" style="width:0%"></i></div>
     </div>
   </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <div class="lbl">سجل القرارات</div>
+      <span class="pill" id="hist-count">0</span>
+    </div>
+    <div id="history" style="font-size:13px"></div>
+  </div>
+
+  <footer>
+    بيانات من أسواق الذهب الموثّق (XAUT/PAXG) — قد تختلف عن سعر وسيطك بهامش بسيط.<br>
+    نظام تحليل آلي وليس نصيحة استثمارية. السكالبينج برافعة يحمل خطر خسارة كامل رأس المال.
+  </footer>
 </div>
 
 <script>
-const AGENTS = [
-  {k:'strategist',e:'📊',n:'المحلل الاستراتيجي',t:'تحليل السوق والترندات'},
-  {k:'content',   e:'✍️',n:'صانع المحتوى',t:'أفكار وكتابة إبداعية'},
-  {k:'tech',      e:'🛠️',n:'الخبير التقني',t:'أدوات وتكاملات وأتمتة'},
-  {k:'marketer',  e:'📣',n:'المسوق الرقمي',t:'تسويق ونمو وأفلييت'},
-  {k:'finance',   e:'💰',n:'المحاسب المالي',t:'تكاليف وعوائد وميزانية'}
-];
-const $ = s => document.querySelector(s);
-const esc = s => String(s??'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const stanceColor = s => s==='موافق'?'var(--ok)':(s==='رفض'?'var(--bad)':'var(--warn)');
+const $ = id => document.getElementById(id);
+const fmt = n => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const DIR = {BUY:['شراء','buy','🟢'], SELL:['بيع','sell','🔴'], NO_TRADE:['لا تداول','wait','🚫'], WAIT:['امتناع','wait','⚪']};
 
-function renderAgents(active, done){
-  $('#agents').innerHTML = AGENTS.map(a=>{
-    const cls = done.includes(a.k)?'done':(active===a.k?'active':'');
-    return `<div class="agent ${cls}">
-      <div class="an">${a.e} ${a.n}</div>
-      <div class="at">${a.t}</div>
-      <div class="ast">${done.includes(a.k)?'✅ انتهى':'⏳ في الانتظار'}</div>
-    </div>`;
-  }).join('');
-}
-renderAgents(null, []);
-
-function msgHTML(c){
-  const a = AGENTS.find(x=>x.k===c.agent_key) || {e:'🤖',n:c.agent_name};
-  const mets = (c.metrics||[]).map(m=>`<div class="met">${esc(m.name)}: <b>${esc(m.value)}</b></div>`).join('');
-  return `<div class="msg">
-    <div class="mh">
-      <div class="mt">${a.e} ${esc(c.agent_name)}</div>
-      <div class="mr">جولة ${c.round} · ${c.latency_ms}ms · ${c.source==='llm'?'نموذج':'تجريبي'}</div>
-    </div>
-    <div class="hl">${esc(c.headline)}</div>
-    <ol class="pts">${(c.points||[]).map(p=>`<li>${esc(p)}</li>`).join('')}</ol>
-    ${mets?`<div class="metrics">${mets}</div>`:''}
-    ${c.recommendation?`<div class="rec">✅ ${esc(c.recommendation)}</div>`:''}
-    <div class="foot">
-      <span>الموقف: <b style="color:${stanceColor(c.stance)}">${esc(c.stance)}</b></span>
-      <span>الثقة: ${c.confidence}%</span>
-    </div>
-  </div>`;
+async function loadMarket(){
+  try{
+    const m = await (await fetch('/api/market')).json();
+    $('price').textContent = fmt(m.price);
+    $('spread').textContent = fmt(m.spread)+'$';
+    $('atr').textContent = fmt(m.atr_5m)+'$';
+    $('rsi').textContent = fmt(m.rsi_5m);
+    $('vwap').textContent = fmt(m.vwap);
+    $('structure').textContent = m.structure;
+    $('source').textContent = m.source;
+    $('session').textContent = m.session;
+    $('analysts').innerHTML = Object.entries(m.signals).map(([k,s])=>{
+      const d = DIR[s.direction] || ['—','wait',''];
+      return `<div class="analyst">
+        <span class="ico">${d[2]}</span>
+        <div style="flex:1">
+          <div class="nm">${k}</div>
+          <div class="st">${(s.reasons||[])[0]||''}</div>
+        </div>
+        <span class="chip ${d[1]}">${d[0]}${s.confidence?' '+s.confidence+'%':''}</span>
+      </div>`;
+    }).join('');
+  }catch(e){ $('source').textContent = 'تعذّر جلب البيانات'; }
 }
 
-function renderVotes(d){
-  const vr = d.vote_result;
-  if(!vr){ $('#votes').innerHTML='<div class="empty" style="padding:20px 0">في انتظار التصويت…</div>'; return; }
-  const rows = vr.detail.map(v=>{
-    const a = AGENTS.find(x=>x.k===v.voter)||{e:'🤖',n:v.voter};
-    const c = v.choice==='yes'?'var(--ok)':(v.choice==='no'?'var(--bad)':'var(--warn)');
-    const w = v.choice==='yes'?100:(v.choice==='no'?100:45);
-    return `<div class="vrow"><div class="vname">${a.e} ${a.n.split(' ')[0]}</div>
-      <div class="bar"><i style="width:${w}%;background:${c}"></i></div>
-      <div style="font-size:10.5px;color:${c};min-width:34px">${v.choice==='yes'?'موافق':v.choice==='no'?'رافض':'ممتنع'}</div></div>`;
-  }).join('');
-  $('#votes').innerHTML = `<div class="vote">${rows}</div>
-    <div class="tally">
-      <span class="y">✅ ${vr.yes}</span><span class="n">❌ ${vr.no}</span><span class="a">⚪ ${vr.abstain}</span>
-    </div>
-    <div class="status" style="margin-top:10px">${vr.passed?'مُرِّر بأغلبية':'لم يُمرَّر / تعادل'} · الحد ${Math.round(vr.threshold*100)}%</div>`;
-}
-
-function renderFinal(d){
-  if(!d.summary && !d.verdict){ $('#final').innerHTML='<div class="empty" style="padding:20px 0">لم يصدر قرار بعد.</div>'; return; }
-  $('#final').innerHTML = `<div style="font-size:12.3px;color:#c3cde8;white-space:pre-wrap">${esc((d.summary||'').replace(/<[^>]+>/g,''))}</div>
-    <div class="verdict"><b>⚖️ الحكم:</b> ${esc(d.verdict||'—')}</div>
-    <div class="status">${d.status==='completed'?'✅ اكتمل':'…'} · ${d.contributions.length} مساهمة · ${d.round} جولة</div>`;
-}
-
-
-/* ── وضع المعاينة بدون خادم: محاكاة محلية بالكامل داخل المتصفح ───────── */
-const OFFLINE = {
-  strategist:{stance:'متحفظ',confidence:62,headline:'السوق واعد لكنه مزدحم — القرار يُبنى على فجوة سوقية',
-    points:['الاهتمام بالمجال في تصاعد خلال 24 شهراً مع تذبذب موسمي واضح — الإطلاق في الذروة خطر.','المنافسة مرتفعة في المحتوى العام، ومنخفضة في الزوايا المتخصصة الضيقة — الفجوة هنا.','الفجوة المرشحة: محتوى «عملي أولاً» بأرقام حقيقية بدل المحتوى النظري السائد.'],
-    metrics:[{name:'اتجاه الاهتمام',value:'تصاعدي موسمي'},{name:'كثافة المنافسة',value:'7/10'}],
-    recommendation:'ابدأ بزاوية متخصصة ضيقة وأعد تقييم الترند كل 30 يوماً.'},
-  content:{stance:'موافق',confidence:78,headline:'زاوية «تجربة 30 يوماً بأرقام مكشوفة» تهزم الوعظ النظري',
-    points:['سلسلة أسبوعية تعرض ما جُرّب وما فشل وما نتج بلقطات شاشة.','هوك: «جرّبتها 30 يوماً بأقل ميزانية — النتيجة صدمتني، وهذه الأرقام».','خطة 4 أسابيع: تشخيص → تنفيذ → أخطاء → خلاصة أرقام.'],
-    metrics:[{name:'زوايا جاهزة',value:'12'},{name:'قطع/أسبوع',value:'5'}],
-    recommendation:'اعتمد صيغة «أرقام مكشوفة» كعمود فقري لشهر كامل.'},
-  tech:{stance:'موافق',confidence:74,headline:'قياس موحّد + أتمتة خفيفة بدل مكدس أدوات ثقيل',
-    points:['تتبع عبر SubID + صفحة وسيطة تربط الأرباح بمعرّف الحملة.','تحليلات خفيفة + حدث مخصص للاشتراك، مع UTM منظم.','سكربت Python واحد يسحب تقرير العمولات يومياً — أرخص من منصة أتمتة.'],
-    metrics:[{name:'تكلفة تقنية',value:'0 — 30$'},{name:'أدوات حرجة',value:'3'}],
-    recommendation:'ابدأ بثلاث أدوات فقط مع قياس موحّد من اليوم الأول.'},
-  marketer:{stance:'متحفظ',confidence:68,headline:'قمع من 3 طبقات: عضوي × اختبار مدفوع صغير × مجتمع',
-    points:['معايير الأفلييت: عمولة تنافسية + تتبع ≥30 يوماً + SubID + سمعة دفع.','SEO على كلمات نية الشراء أرخص وأعلى تحويلاً من الكلمات العامة.','اختبار مدفوع 100—200$: أوقف أي مجموعة تتجاوز 50 نقرة دون تحويل.'],
-    metrics:[{name:'ميزانية اختبار',value:'100—200$'},{name:'معيار الإيقاف',value:'50 نقرة'}],
-    recommendation:'لا توسّع الميزانية قبل إثبات سعر تحويل مقبول على عينة كافية.'},
-  finance:{stance:'متحفظ',confidence:71,headline:'نرحب بالدخول بشرط سقف خسارة معلن وقياس دقيق',
-    points:['تكاليف ثابتة 5—30$ شهرياً؛ المتغيرة حسب الاختبار.','سيناريو واقعي: 200$ تكلفة → 320$ إيراد → ROI ≈ 60%.','بدون SubID قد ندفع مقابل زيارات لا تُنسب إلينا — التتبع أولاً.'],
-    metrics:[{name:'نقطة التعادل',value:'≈220$/شهر'},{name:'سقف الخسارة',value:'150$'}],
-    recommendation:'نفّذ بميزانية ≤150$ ومراجعة مالية بعد 30 يوماً.'}
-};
-
-function offlineDemo(topic){
-  const keys = AGENTS.map(a=>a.k);
-  let acc = [];
-  $('#agents').innerHTML = AGENTS.map(a=>`<div class="agent"><div class="an">${a.e} ${a.n}</div><div class="at">${a.t}</div><div class="ast">⏳ في الانتظار</div></div>`).join('');
-  const step = (i)=>{
-    if(i>=keys.length){
-      const detail = keys.map((k,ix)=>({voter:k, choice:(OFFLINE[k].stance==='موافق'?'yes':'abstain')}));
-      const yes = detail.filter(v=>v.choice==='yes').length;
-      renderVotes({vote_result:{yes,no:0,abstain:detail.length-yes,passed:true,threshold:.5,detail}});
-      renderFinal({summary:'اتفق الفريق على أن الفرصة قائمة بشرط زاوية متخصصة + قياس دقيق. الخلاف: المسوق يريد اختباراً مدفوعاً أسرع، والمحاسب يطلب سقف خسارة 150$.',verdict:'تنفيذ تجربة 30 يوماً بميزانية ≤150$ وقياس SubID قبل الإطلاق.',status:'completed',contributions:acc,round:1});
-      $('#status').innerHTML='✅ اكتمل النقاش (عرض تجريبي داخل المتصفح)';
-      renderAgents(null, keys);
-      $('#go').disabled=false; $('#go').textContent='تشغيل نقاش جديد ▶';
+async function loadDecisions(){
+  try{
+    const h = await (await fetch('/api/decisions?limit=12')).json();
+    $('hist-count').textContent = h.length;
+    if(!h.length){
+      $('history').innerHTML = '<div class="wait">لا توجد دورات بعد — اضغط «دورة الآن».</div>';
       return;
     }
-    const k = keys[i], d = OFFLINE[k], a = AGENTS[i];
-    renderAgents(k, keys.slice(0,i));
-    acc.push({agent_key:k,agent_name:a.n,emoji:a.e,round:1,latency_ms:900+Math.random()*800|0,source:'demo',
-      headline:d.headline,points:d.points,metrics:d.metrics,recommendation:d.recommendation,
-      stance:d.stance,confidence:d.confidence});
-    $('#stream').innerHTML = acc.map(msgHTML).join('');
-    $('#stream').scrollTop = $('#stream').scrollHeight;
-    $('#status').innerHTML = `<span class="pulse"></span> ${a.n} يعمل الآن…`;
-    setTimeout(()=>step(i+1), 1100);
-  };
-  step(0);
+    const last = h[h.length-1];
+    const d = DIR[last.direction] || DIR.NO_TRADE;
+    $('decision').className = 'decision ' + (last.trade?'d-trade':'d-none');
+    $('d-title').innerHTML = `${d[2]} ${d[0]} <span style="font-size:15px;color:var(--dim)">
+      · ${last.timeframe} · ${new Date(last.ts*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})} UTC</span>`;
+    $('d-reason').textContent = last.reason || '';
+    $('d-levels').innerHTML = last.trade ? `
+      <div class="lv"><span class="lbl">دخول</span><b class="mono">${fmt(last.entry)}</b></div>
+      <div class="lv"><span class="lbl">وقف</span><b class="mono sell">${fmt(last.sl)}</b></div>
+      <div class="lv"><span class="lbl">هدف 1</span><b class="mono buy">${fmt(last.tp1)}</b></div>
+      <div class="lv"><span class="lbl">هدف 2</span><b class="mono buy">${fmt(last.tp2)}</b></div>
+      <div class="lv"><span class="lbl">R:R</span><b class="mono">${fmt(last.rr)}</b></div>
+      <div class="lv"><span class="lbl">ثقة</span><b class="mono">${last.confidence}%</b></div>` : '';
+
+    $('history').innerHTML = h.slice().reverse().map(x=>{
+      const dd = DIR[x.direction] || DIR.NO_TRADE;
+      const t = new Date(x.ts*1000).toISOString().slice(11,16);
+      return `<div class="row">
+        <span>${dd[2]} <span class="${dd[1]}">${dd[0]}</span> · ${x.timeframe} · ${t}</span>
+        <b class="mono">${x.trade ? fmt(x.entry)+' → '+fmt(x.tp1) : '—'}</b>
+      </div>`;
+    }).join('');
+  }catch(e){}
 }
 
-let timer=null, curId=null;
-
-async function poll(){
-  if(!curId) return;
+async function loadHealth(){
   try{
-    const r = await fetch('/api/debate/'+curId);
-    const d = await r.json();
-    $('#dotNet').className='dot';
-    $('#netTxt').textContent='متصل';
-    const done = AGENTS.filter(a=>d.contributions.some(c=>c.agent_key===a.k && c.round===d.round)).map(a=>a.k);
-    const active = AGENTS.map(a=>a.k).find(k=>!done.includes(k) && d.status==='running');
-    renderAgents(active, done);
-    $('#stream').innerHTML = d.contributions.length
-      ? d.contributions.map(msgHTML).join('')
-      : '<div class="empty">الفريق يستعد…</div>';
-    $('#stream').scrollTop = $('#stream').scrollHeight;
-    renderVotes(d); renderFinal(d);
-    $('#status').innerHTML = d.status==='running'
-      ? `<span class="pulse"></span> جولة ${d.round} قيد التنفيذ — ${d.contributions.length} مساهمة`
-      : (d.status==='completed'?`✅ اكتمل النقاش · ${d.id}`:`الحالة: ${d.status}`);
-    if(d.status==='completed'||d.status==='failed'){
-      clearInterval(timer); timer=null; $('#go').disabled=false;
-      $('#go').textContent='تشغيل نقاش جديد ▶';
-    }
-  }catch(e){
-    $('#dotNet').className='dot off'; $('#netTxt').textContent='تعذّر الاتصال';
-  }
+    const h = await (await fetch('/health')).json();
+    $('status').textContent = h.llm ? '🧠 النموذج: '+ (h.llm_detail?.label||'مفعّل') : '🧠 إشارة حتمية';
+    const sch = h.gold?.scheduler || {};
+    $('sched').textContent = `⏰ التالي ${sch.next_utc||'—'} UTC`;
+    const s = h.stats||{};
+    $('s-rounds').textContent = s.rounds ?? 0;
+    $('s-trades').textContent = s.trades ?? 0;
+    $('s-none').textContent = s.no_trades ?? 0;
+    const pct = s.rounds ? Math.round((s.trades||0)/s.rounds*100) : 0;
+    $('s-bar').style.width = pct+'%';
+  }catch(e){}
 }
 
-async function startDebate(){
-  const topic = $('#topic').value.trim() || 'ما رأيكم في الربح من التسويق بالعمولة في 2026؟';
-  $('#go').disabled=true; $('#go').textContent='جارٍ التشغيل…';
-  curId=null;
-  $('#stream').innerHTML='<div class="empty"><span class="pulse"></span> المدير يوجّه المهام إلى الفريق…</div>';
+async function runCycle(){
+  const b = $('run');
+  b.disabled = true; b.textContent = '⏳ يعمل… (٤–٦ دقائق)';
   try{
-    const r = await fetch('/api/debate',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({topic, background:true})});
-    const d = await r.json();
-    curId = d.debate_id;
-    clearInterval(timer); timer=setInterval(poll, 700); poll();
-  }catch(e){
-    // لا خادم (معاينة الملف) → محاكاة محلية كاملة
-    curId=null; offlineDemo(topic);
-  }
+    await fetch('/api/cycle',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    await loadDecisions(); await loadHealth();
+  }catch(e){ alert('تعذّر تشغيل الدورة'); }
+  b.disabled = false; b.textContent = '▶ دورة الآن';
 }
 
-$('#go').onclick = startDebate;
-$('#topic').addEventListener('keydown', e=>{ if(e.key==='Enter') startDebate(); });
-
-fetch('/health').then(r=>r.json()).then(h=>{
-  $('#dotNet').className='dot'; $('#netTxt').textContent='متصل';
-  $('#llmBadge').textContent = 'النموذج: ' + (h.llm?'مفعّل ✅':'وضع تجريبي');
-  $('#storeBadge').textContent = 'التخزين: ' + (h.store==='RedisStore'?'Redis':'ذاكرة داخلية');
-}).catch(()=>{ $('#dotNet').className='dot off'; $('#netTxt').textContent='الخادم غير متاح'; });
-
-startDebate();
+loadMarket(); loadDecisions(); loadHealth();
+setInterval(loadMarket, 10000);
+setInterval(loadHealth, 15000);
+setInterval(loadDecisions, 30000);
 </script>
 </body>
 </html>
