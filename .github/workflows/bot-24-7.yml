@@ -64,6 +64,8 @@ jobs:
           CYCLE_TIMEFRAME=auto
           MANAGER_COMMENT_LLM=false
           PIN_TRADE=true
+          LIVE_CHART=true
+          LIVE_CHART_INTERVAL=60
           LOG_FILE=
           PORT=8000
           EOF
