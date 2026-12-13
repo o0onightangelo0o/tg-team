@@ -29,11 +29,11 @@ load_env(override=False)   # بلا اعتماد على python-dotenv
 
 NAMES = {
     "manager": "🎛️ المدير",
-    "strategist": "📊 المحلل الاستراتيجي",
-    "content": "✍️ صانع المحتوى",
-    "tech": "🛠️ الخبير التقني",
-    "marketer": "📣 المسوق الرقمي",
-    "finance": "💰 المحاسب المالي",
+    "structure": "🏗️ محلل البنية",
+    "liquidity": "🌊 محلل السيولة",
+    "trend": "📈 محلل الاتجاه",
+    "momentum": "⚡ محلل الزخم",
+    "volatility": "🛡️ محلل التقلب",
 }
 API = "https://api.telegram.org"
 OK, BAD, WARN, INFO = "✅", "❌", "⚠️ ", "ℹ️ "

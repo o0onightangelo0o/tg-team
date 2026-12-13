@@ -26,6 +26,7 @@ from .config import DASHBOARD_DIR, settings
 from .llm import LLMClient
 from .manager import Manager
 from .poller import LongPoller
+from .scheduler import HourlyScheduler
 from .roles import AGENTS_BY_KEY, DEBATE_ORDER
 from .store import build_store
 from .telegram_client import TelegramBot, TelegramError
@@ -50,11 +51,9 @@ def _setup_file_log(cfg) -> None:
 log = logging.getLogger("app")
 
 
-class DebateRequest(BaseModel):
-    topic: str = Field(..., min_length=5, max_length=1000)
+class CycleRequest(BaseModel):
     chat_id: str | None = None
-    requester: str = "API"
-    background: bool = True
+    timeframe: str = Field(default="", pattern="^(|1m|5m|15m)$")
 
 
 @asynccontextmanager
@@ -74,6 +73,10 @@ async def lifespan(app: FastAPI):
 
     manager_tg = TelegramBot("manager", cfg.manager_token) if cfg.manager_token else None
     manager = Manager(store, workers, telegram=manager_tg, llm=llm, cfg=cfg)
+
+    # ── المجدول الساعي: دورة تحليل سكالب كل ساعة (قلب التشغيل 24/7) ──
+    scheduler = HourlyScheduler(manager, cfg)
+    await scheduler.start()
 
     # ── استقبال التحديثات ────────────────────────────────────────────
     pollers: dict[str, LongPoller] = {}
@@ -111,6 +114,7 @@ async def lifespan(app: FastAPI):
     app.state.manager = manager
     app.state.llm = llm
     app.state.pollers = pollers
+    app.state.scheduler = scheduler
 
     # ملخص جاهزية عند الإقلاع
     if cfg.missing_tokens:
@@ -125,6 +129,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("⏹️ إيقاف نظيف…")
+        await scheduler.stop()
         for p in pollers.values():
             await p.stop()
         for w in workers.values():
@@ -134,8 +139,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Telegram Bot Orchestrator — فريق الربح من الإنترنت",
-    version="1.0.0",
+    title="مكتب الذهب — Gold Scalping Desk (XAUUSD)",
+    version="2.0.0",
     lifespan=lifespan,
 )
 app.include_router(webhook_router)
@@ -158,6 +163,8 @@ async def health(request: Request) -> dict[str, Any]:
         "missing_tokens": settings.missing_tokens,
         "pollers": {k: p.status() for k, p in pollers.items()},
         "stats": mgr.stats,
+        "gold": {"symbol": settings.gold_symbol,
+                 "scheduler": request.app.state.scheduler.status()},
         "agents": mgr.roster(),
     }
 
@@ -191,52 +198,49 @@ async def agents(request: Request) -> list[dict]:
     return request.app.state.manager.roster()
 
 
-@app.post("/api/debate")
-async def create_debate(payload: DebateRequest, request: Request) -> dict[str, Any]:
+@app.post("/api/cycle")
+async def run_cycle(payload: CycleRequest, request: Request) -> dict[str, Any]:
+    """يشغّل دورة تحليل سكالب كاملة الآن ويُعيد القرار."""
     mgr: Manager = request.app.state.manager
-    debate = await mgr.start_debate(
-        payload.topic, chat_id=payload.chat_id or settings.debate_chat_id,
-        requester=payload.requester, background=payload.background,
-    )
-    if payload.background:
-        return {"debate_id": debate.id, "status": "started"}
-    return {"debate_id": debate.id, "debate": debate.to_public()}
+    d = await mgr.run_cycle(payload.chat_id or settings.debate_chat_id,
+                            trigger="api", timeframe=payload.timeframe or "")
+    return d.as_dict()
 
 
-@app.get("/api/debate/{debate_id}")
-async def get_debate(debate_id: str, request: Request) -> dict[str, Any]:
-    debate = await request.app.state.store.get_debate(debate_id)
-    if not debate:
-        raise HTTPException(404, "نقاش غير موجود")
-    return debate.to_public()
+@app.get("/api/decisions")
+async def decisions(request: Request, limit: int = Query(default=24, le=200)) -> list[dict]:
+    mgr: Manager = request.app.state.manager
+    return [d.as_dict() for d in mgr.history[-limit:]]
 
 
-@app.post("/api/debate/{debate_id}/wait")
-async def wait_debate(debate_id: str, request: Request,
-                      timeout: int = Query(default=180, le=900)) -> dict[str, Any]:
-    debate = await request.app.state.manager.wait(debate_id, timeout=timeout)
-    if not debate:
-        raise HTTPException(404, "نقاش غير موجود")
-    return debate.to_public()
+@app.get("/api/decision/last")
+async def last_decision(request: Request) -> dict[str, Any]:
+    mgr: Manager = request.app.state.manager
+    if not mgr.history:
+        raise HTTPException(404, "لا توجد دورة بعد")
+    return mgr.history[-1].as_dict()
 
 
-@app.get("/api/debates")
-async def list_debates(request: Request, limit: int = Query(default=20, le=100)) -> list[dict]:
-    debates = await request.app.state.store.list_debates(limit=limit)
-    return [
-        {
-            "id": d.id, "topic": d.topic, "status": d.status, "round": d.round,
-            "created_at": d.created_at,
-            "contributions": len(d.contributions),
-            "verdict": d.verdict,
-        }
-        for d in debates
-    ]
-
-
-@app.post("/api/debate/{debate_id}/cancel")
-async def cancel_debate(debate_id: str, request: Request) -> dict[str, bool]:
-    return {"cancelled": await request.app.state.manager.cancel(debate_id)}
+@app.get("/api/market")
+async def market(request: Request) -> dict[str, Any]:
+    """لقطة السوق الحالية + إشارات الاستراتيجيات الخمس (بلا نقاش)."""
+    st = request.app.state
+    snap = await st.manager.feed.snapshot(force=True)
+    from .strategies import evaluate_all, reach_consensus
+    sigs = evaluate_all(snap)
+    cons = reach_consensus(sigs)
+    return {
+        "symbol": snap.symbol, "price": snap.price, "source": snap.source,
+        "bid": snap.bid, "ask": snap.ask, "spread": snap.spread,
+        "atr_5m": snap.atr_5m, "rsi_5m": snap.rsi_5m,
+        "ema9": snap.ema9, "ema21": snap.ema21, "ema50": snap.ema50,
+        "vwap": snap.vwap, "structure": snap.structure(),
+        "session": snap.session, "trend_1h": snap.trend_1h,
+        "signals": {k: {"direction": v.direction, "confidence": v.confidence,
+                        "rr": v.rr, "reasons": v.reasons} for k, v in sigs.items()},
+        "consensus": {"direction": cons.direction, "trade": cons.trade,
+                      "confidence": cons.confidence, "reason": cons.reason},
+    }
 
 
 # ══════════════════════════════════════════════════════════════════

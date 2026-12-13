@@ -67,6 +67,7 @@ class TelegramBot:
     async def _call(
         self, method: str, payload: dict[str, Any] | None = None, *,
         timeout: int | None = None, retries: int = 2,
+        files: dict[str, Any] | None = None,
     ) -> dict:
         if not self.token:
             raise TelegramError(f"لا يوجد توكن للبوت {self.bot_key}")
@@ -76,7 +77,13 @@ class TelegramBot:
         for attempt in range(retries + 1):
             try:
                 async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-                    resp = await client.post(url, json=payload)
+                    if files:
+                        # multipart: الحقول النصية + الملف (الشكل الذي يطلبه تيليجرام)
+                        data = {k: (v if isinstance(v, str) else str(v))
+                                for k, v in payload.items()}
+                        resp = await client.post(url, data=data, files=files)
+                    else:
+                        resp = await client.post(url, json=payload)
                 try:
                     data = resp.json()
                 except ValueError as exc:  # noqa: BLE001
@@ -134,6 +141,31 @@ class TelegramBot:
                 payload.pop("parse_mode", None)
                 results.append(await self._call("sendMessage", payload))
         return results
+
+    # ── إرسال صورة (الشارت) ───────────────────────────────────────
+    async def send_photo(self, chat_id: str | int, png: bytes,
+                         caption: str = "", *, filename: str = "chart.png") -> dict:
+        payload = {"chat_id": chat_id, "caption": caption[:1024],
+                   "parse_mode": "HTML"}
+        try:
+            return await self._call("sendPhoto", payload, files={
+                "photo": (filename, png, "image/png")})
+        except TelegramError as exc:
+            log.warning("فشل إرسال الصورة (%s) — إرسال النص فقط", exc)
+            raise
+
+    # ── تحديث الاسم والصورة الرمزية للبوت ─────────────────────────
+    async def set_my_name(self, name: str) -> dict:
+        return await self._call("setMyName", {"name": name[:64]})
+
+    async def set_my_description(self, text: str) -> dict:
+        return await self._call("setMyDescription", {"description": text[:512]})
+
+    async def set_profile_photo(self, png: bytes, filename: str = "avatar.png") -> dict:
+        import json as _json
+        return await self._call("setMyProfilePhoto", {
+            "photo": _json.dumps({"type": "static", "photo": "attach://photo_file"}),
+        }, files={"photo_file": (filename, png, "image/png")})
 
     # ── استقبال التحديثات (Long Polling) ──────────────────────────
     async def get_updates(self, offset: int | None = None,

@@ -14,9 +14,13 @@ def _uid(prefix: str) -> str:
 
 
 class Stance(str, Enum):
-    AGREE = "موافق"
-    CAUTIOUS = "متحفظ"
-    REJECT = "رفض"
+    AGREE = "تأييد"
+    CAUTIOUS = "امتناع"
+    REJECT = "معارضة"
+    # مرادفات للتوافق مع أي مخرجات قديمة
+    LEGACY_AGREE = "موافق"
+    LEGACY_CAUTIOUS = "متحفظ"
+    LEGACY_REJECT = "رفض"
 
 
 class MessageType(str, Enum):
@@ -41,13 +45,18 @@ class AgentOutput(BaseModel):
     recommendation: str = ""
     stance: str = Stance.CAUTIOUS.value
     confidence: int = 60
+    direction: str = "WAIT"      # BUY | SELL | WAIT — إشارة استراتيجية المحلل
+    levels: dict[str, float] = Field(default_factory=dict)  # entry/sl/tp1/tp2/rr
 
     @property
     def stance_enum(self) -> Stance:
-        try:
-            return Stance(self.stance)
-        except ValueError:
-            return Stance.CAUTIOUS
+        """تطبيع الموقف: تأييد / معارضة / امتناع."""
+        raw = (self.stance or "").strip()
+        if raw in ("تأييد", "موافق"):
+            return Stance.AGREE
+        if raw in ("معارضة", "رفض"):
+            return Stance.REJECT
+        return Stance.CAUTIOUS
 
     def as_text(self) -> str:
         """تحويل المخرجات إلى رسالة تيليجرام بتنسيق HTML."""
@@ -60,6 +69,17 @@ class AgentOutput(BaseModel):
             for m in self.metrics:
                 note = f" — <i>{m.note}</i>" if m.note else ""
                 lines.append(f"• {m.name}: <b>{m.value}</b>{note}")
+        if self.direction in ("BUY", "SELL"):
+            arrow = "🟢 شراء" if self.direction == "BUY" else "🔴 بيع"
+            lv = self.levels or {}
+            detail = ""
+            if lv.get("entry"):
+                detail = (f"\nدخول <b>{lv['entry']:,.2f}</b> · وقف <b>{lv.get('sl', 0):,.2f}</b> · "
+                          f"هدف1 <b>{lv.get('tp1', 0):,.2f}</b> · هدف2 <b>{lv.get('tp2', 0):,.2f}</b>"
+                          + (f" · R:R {lv['rr']:.2f}" if lv.get("rr") else ""))
+            lines += ["", f"<b>🎯 الإشارة:</b> {arrow}{detail}"]
+        elif self.direction == "WAIT":
+            lines += ["", "<b>🎯 الإشارة:</b> ⚪ لا صفقة من هذه الزاوية"]
         if self.recommendation:
             lines += ["", f"<b>✅ التوصية:</b> {self.recommendation}"]
         lines += [

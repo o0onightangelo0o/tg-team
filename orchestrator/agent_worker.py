@@ -13,14 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from .config import Settings, settings as default_settings
 from .llm import LLMClient, run_agent
 from .models import (
-    AgentContribution, Debate, DebateMessage, MessageType, VoteRecord, VoteResult,
+    AgentContribution, Debate, DebateMessage, MessageType, Stance, VoteRecord, VoteResult,
 )
-from .roles import Agent
+from .roles import GoldAgent as Agent
 from .store import Store
 from .telegram_client import TelegramBot, TelegramError
 
@@ -87,27 +88,41 @@ class AgentWorker:
     #  معالجة مهمة واحدة
     # ══════════════════════════════════════════════════════════════
     async def handle(self, message: DebateMessage) -> AgentContribution | None:
+        """مسار الطابور (توافق خلفي): يستخرج الإشارة المحسوبة من المهمة."""
         if message.msg_type not in (MessageType.TASK, MessageType.MESSAGE):
             return None
-
         debate = await self.store.get_debate(message.debate_id)
         if debate is None:
-            log.warning("[%s] نقاش غير موجود: %s", self.agent.key, message.debate_id)
             return None
+        payload = message.payload or {}
+        ctx = payload.get("market_ctx", "")
+        sig_key = payload.get("signal_key", "")
+        from .market import GoldDataFeed
+        from .strategies import STRATEGIES, Signal
+        try:
+            snap = await GoldDataFeed().snapshot()
+            sig = STRATEGIES.get(sig_key, lambda s: Signal(sig_key, sig_key))(snap)
+            if not ctx:
+                ctx = snap.as_prompt_context()
+        except Exception:  # noqa: BLE001
+            sig = Signal(sig_key or self.agent.key, self.agent.strategy_ar)
+        return await self.contribute(debate, ctx, sig,
+                                     payload.get("transcript", "أنت أول من يتحدث."),
+                                     round_no=message.round)
 
-        transcript = self._build_context(debate)
-        extra = message.payload.get("instruction", "")
-
+    async def contribute(
+        self, debate: Debate, market_ctx: str, sig, transcript: str,
+        round_no: int = 1,
+    ) -> AgentContribution | None:
+        """
+        مشاركة واحدة في النقاش:
+          إشارة محسوبة مسبقاً → صياغة عربية (نموذج أو حتمي) → حفظ → إرسال → تصويت
+        """
         if self.tg and self.cfg.broadcast_to_group and debate.chat_id:
             await self.tg.send_typing(debate.chat_id)
 
         output, source, ms = await run_agent(
-            self.agent,
-            topic=debate.topic,
-            transcript=transcript,
-            round_no=message.round,
-            llm=self.llm,
-            extra=extra,
+            self.agent, market_ctx, sig, transcript, round_no, llm=self.llm,
         )
 
         contribution = AgentContribution(
@@ -115,71 +130,39 @@ class AgentWorker:
             agent_name=self.agent.name_ar,
             emoji=self.agent.emoji,
             output=output,
-            message_id=message.id,
-            round=message.round,
+            message_id=f"msg-{self.agent.key}-{int(time.time() * 1000) % 1000000}",
+            round=round_no,
             latency_ms=ms,
             source=source,  # type: ignore[arg-type]
         )
 
-        # 1) خزّن في الذاكرة المشتركة
+        # 1) حفظ في الذاكرة المشتركة
         await self._persist_contribution(debate.id, contribution)
-
-        # 2) أرسل إلى مجموعة تيليجرام بتوكن هذا البوت
+        # 2) إرسال بتوكن هذا البوت (اسمه وصورته في تيليجرام)
         if self.tg and self.cfg.broadcast_to_group and debate.chat_id:
             await self._send_to_group(debate, contribution)
-
-        # 3) صوّت وأبلغ المدير
+        # 3) تصويت
         await self._cast_vote(debate, contribution)
-
-        # 4) انشر على الناقل ليستلمها المدير فوراً
-        await self.store.publish(DebateMessage(
-            debate_id=debate.id,
-            sender=self.agent.key,
-            msg_type=MessageType.MESSAGE,
-            content=output.headline,
-            payload={
-                "headline": output.headline,
-                "stance": output.stance,
-                "confidence": output.confidence,
-                "recommendation": output.recommendation,
-                "source": source,
-                "latency_ms": ms,
-            },
-            reply_to=message.id,
-            round=message.round,
-        ))
+        # 4) نشر على الناقل (لدعم الواجهات/Dashboard)
+        try:
+            await self.store.publish(DebateMessage(
+                debate_id=debate.id, sender=self.agent.key,
+                msg_type=MessageType.MESSAGE, content=output.headline,
+                payload={"direction": output.direction, "stance": output.stance,
+                         "confidence": output.confidence, "source": source},
+                round=round_no,
+            ))
+        except Exception:  # noqa: BLE001
+            pass
 
         self.processed += 1
-        log.info("✅ [%s] جولة %d — %.0fms (%s)",
-                 self.agent.key, message.round, ms, source)
+        log.info("✅ [%s] جولة %d — %s · %.0fms (%s)", self.agent.key, round_no,
+                 output.direction, ms, source)
         return contribution
 
     # ══════════════════════════════════════════════════════════════
     #  بناء السياق المشترك
     # ══════════════════════════════════════════════════════════════
-    def _build_context(self, debate: Debate) -> str:
-        """
-        السياق = ملخص مساهمات هذه الجولة + بيانات السوق المتراكمة من الجولات السابقة.
-        هذا ما يجعل النقاش «حواراً» لا خمس مونولوجات متوازية.
-        """
-        current_round = [c for c in debate.contributions if c.round == debate.round]
-        if current_round:
-            lines = [
-                f"[{c.agent_name}] {c.output.headline}\n"
-                + "\n".join(f"- {p}" for p in c.output.points[:3])
-                + f"\n  → {c.output.stance} | ثقة {c.output.confidence}%"
-                for c in current_round
-            ]
-            base = "مساهمات هذه الجولة حتى الآن:\n" + "\n\n".join(lines)
-        else:
-            base = "أنت أول من يتحدث في هذه الجولة."
-
-        if debate.round > 1:
-            market = self._market_digest(debate)
-            if market:
-                base += "\n\nبيانات تراكمت من الجولات السابقة (استخدمها، لا تكررها):\n" + market
-        return base
-
     @staticmethod
     def _market_digest(debate: Debate) -> str:
         """يجمع كل المؤشرات الرقمية التي ذكرها الفريق — «قاعدة بيانات السوق» الحيّة."""
@@ -203,7 +186,7 @@ class AgentWorker:
         assert self.tg is not None
         header = (
             f"{self.agent.emoji} <b>{self.agent.name_ar}</b>\n"
-            f"<i>{self.agent.title_ar} · جولة {c.round}</i>\n"
+            f"<i>استراتيجية: {self.agent.strategy_ar} · جولة {c.round}</i>\n"
             f"➖➖➖➖➖➖➖➖\n"
         )
         try:
@@ -220,16 +203,20 @@ class AgentWorker:
         """
         stance = c.output.stance_enum
         conf = c.output.confidence
-        if stance.value == "موافق" or (stance.value == "متحفظ" and conf >= 70):
+        direction = (c.output.direction or "WAIT").upper()
+        if direction in ("BUY", "SELL"):
             choice, reason = "yes", c.output.recommendation or c.output.headline
-        elif stance.value == "رفض" or (stance.value == "متحفظ" and conf < 45):
+        elif stance.value == Stance.REJECT:
             choice, reason = "no", c.output.headline
         else:
-            choice, reason = "abstain", "بيانات غير كافية للحسم"
+            choice, reason = "abstain", "استراتيجيتي لا تعطي إشارة دخول الآن"
 
-        await self.store.add_vote(debate.id, VoteRecord(
-            voter=self.agent.key, target="proposal", choice=choice, reason=reason,
-        ))
+        try:
+            await self.store.add_vote(debate.id, VoteRecord(
+                voter=self.agent.key, target="gold_scalp", choice=choice, reason=reason,
+            ))
+        except Exception:  # noqa: BLE001
+            pass
 
     # ══════════════════════════════════════════════════════════════
     #  عرض الحالة
@@ -239,6 +226,7 @@ class AgentWorker:
             "key": self.agent.key,
             "name": self.agent.name_ar,
             "emoji": self.agent.emoji,
+            "strategy": self.agent.strategy_ar,
             "running": self._running,
             "processed": self.processed,
         }

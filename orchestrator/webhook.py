@@ -1,111 +1,103 @@
 """
-استقبال Webhooks من Telegram + توجيه الأوامر.
+معالجة تحديثات تيليجرام — أوامر مكتب الذهب.
 
-نقطة النهاية لكل بوت:  POST /webhook/<bot_key>
-  - نتحقق من رأس X-Telegram-Bot-Api-Secret-Token
-  - نعيد 200 فوراً (تيليجرام يعيد المحاولة إن تأخرنا)
-  - ننفّذ المعالجة في الخلفية عبر Queue
-
-الأوامر المدعومة (يكتبها المستخدم في المجموعة أو الخاص):
-  /start           تعريف بالنظام
-  /idea <موضوع>    إطلاق نقاش جديد  ← الأمر الأساسي
-  /status           حالة النقاشات الجارية
-  /last             آخر نقاش كامل
-  /debates          قائمة النقاشات
-  /agents           فريق البوتات
-  /stop <id>        إلغاء نقاش
-  /help             المساعدة
+الأوامر:
+  /run            يشغّل دورة سكالب كاملة الآن (شارت + نقاش + قرار)
+  /chart          يرسل شارت اللحظة فقط بلا نقاش
+  /price          سعر الذهب اللحظي + المؤشرات الأساسية
+  /last           آخر قرار صادر
+  /perf           أداء المكتب (كم دورة، كم صفقة، كم امتناع)
+  /agents         المحللون واستراتيجيات كل واحد
+  /verify         فحص جاهزية النظام وبيانات السوق
+  /bind /unbind   ربط المجموعة
+  /id             معرّف المحادثة
+رسالة حرة في المجموعة لا تشغّل شيئاً (لمنع الدورات غير المقصودة).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
+from .config import settings
 from .manager import Manager
-from .models import MessageType, DebateMessage
-from .roles import AGENTS_BY_KEY, DEBATE_ORDER
+from .roles import AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_NAME
 
 log = logging.getLogger("webhook")
 router = APIRouter()
 
+HELP_TEXT = (
+    f"🏛️ <b>{MANAGER_NAME}</b>\n"
+    "فريق تحليل سكالبينج الذهب XAUUSD — دورة تحليل كل ساعة.\n"
+    "➖➖➖➖➖➖➖➖\n"
+    "<b>الأوامر:</b>\n"
+    "• <code>/run</code> — دورة تحليل كاملة الآن\n"
+    "• <code>/chart</code> — شارت اللحظة فقط\n"
+    "• <code>/price</code> — السعر والمؤشرات الأساسية\n"
+    "• <code>/last</code> — آخر قرار\n"
+    "• <code>/perf</code> — أداء المكتب\n"
+    "• <code>/agents</code> — المحللون واستراتيجياتهم\n"
+    "• <code>/verify</code> — فحص جاهزية النظام\n"
+    "• <code>/bind</code> · <code>/unbind</code> · <code>/id</code>\n"
+    "➖➖➖➖➖➖➖➖\n"
+    "<i>لا يبدأ أي تحليل من رسالة عادية — استخدم /run حتى لا تُستهلك "
+    "الحصة بلا داعٍ.</i>"
+)
+
+
 def _chat_type(update: dict) -> str:
     msg = update.get("message") or {}
-    return (msg.get("chat") or {}).get("type", "private")
+    return (msg.get("chat") or {}).get("type", "")
 
 
-async def _is_group_admin(manager: "Manager", chat_id: str, user_id: int) -> bool:
-    """هل المستخدم مشرف في المجموعة؟ (لتقييد الأوامر الحساسة)"""
-    if not manager.help_bot:
+def _chat_id(update: dict) -> str:
+    msg = (update.get("message")
+           or update.get("callback_query", {}).get("message") or {})
+    return str((msg.get("chat") or {}).get("id", ""))
+
+
+def _text(update: dict) -> str:
+    return ((update.get("message") or {}).get("text") or "").strip()
+
+
+def _sender(update: dict) -> tuple[int, str]:
+    frm = (update.get("message") or {}).get("from") or {}
+    name = frm.get("first_name") or frm.get("username") or "مستخدم"
+    return int(frm.get("id", 0)), name
+
+
+def parse_command(text: str) -> tuple[str, str]:
+    if not text.startswith("/"):
+        return "", text
+    parts = text[1:].split(maxsplit=1)
+    cmd = parts[0].split("@")[0].lower()
+    return cmd, (parts[1].strip() if len(parts) > 1 else "")
+
+
+async def _is_group_admin(manager: Manager, chat_id: str, user_id: int) -> bool:
+    if not manager.tg:
         return False
     try:
-        m = await manager.help_bot.get_chat_member(chat_id, user_id)
+        m = await manager.tg.get_chat_member(chat_id, user_id)
         return m.get("status") in ("administrator", "creator")
     except Exception:  # noqa: BLE001
         return False
 
 
-async def _welcome(manager: "Manager", chat_id: str, title: str) -> None:
-    await manager.help_bot.send_message(
-        chat_id,
-        f"✅ <b>تم ربط هذه المجموعة بنجاح</b>\n"
-        f"➖➖➖➖➖➖➖➖\n"
-        f"📌 المجموعة: «{title or '—'}» (<code>{chat_id}</code>)\n\n"
-        "أنا <b>المدير</b>، وهؤلاء فريقي:\n"
-        "📊 المحلل الاستراتيجي · ✍️ صانع المحتوى · 🛠️ الخبير التقني · "
-        "📣 المسوق الرقمي · 💰 المحاسب المالي\n\n"
-        "<b>ابدأ الآن:</b>\n"
-        "<code>/idea ما رأيكم في الربح من التسويق بالعمولة في 2026؟</code>\n\n"
-        "أو اكتب موضوعك مباشرة كرسالة عادية.\n"
-        "<i>للفحص: /verify · للمساعدة: /help</i>",
-    )
-
-
-def parse_command(text: str) -> tuple[str, str]:
-    """
-    يفصل الأمر عن وسيطه بدقة: ``/idea موضوع`` → ("idea", "موضوع").
-    يدعم صيغة ``/idea@MyBot`` الشائعة في المجموعات.
-    `/id` لا يطابق `/idea` بعد الآن (كان خطأً حقيقياً كشفه الاختبار).
-    """
-    text = text.strip()
-    if not text.startswith("/"):
-        return "", text
-    head, _, rest = text.partition(" ")
-    cmd = head[1:].split("@", 1)[0].lower()
-    return cmd, rest.strip()
-
-
-def _sender(update: dict) -> tuple[int, str]:
-    frm = (update.get("message") or {}).get("from") or {}
-    return int(frm.get("id", 0)), str(frm.get("first_name", ""))
-
-
-HELP_TEXT = (
-    "🤖 <b>نظام بوتات الربح من الإنترنت</b>\n\n"
-    "<b>الأوامر:</b>\n"
-    "• <code>/idea موضوع النقاش</code> — يشغّل نقاشاً كاملاً بين الفريق\n"
-    "• <code>/status</code> — حالة النقاشات الجارية\n"
-    "• <code>/last</code> — آخر نقاش ونتيجته\n"
-    "• <code>/agents</code> — أعضاء الفريق\n"
-    "• <code>/stop DEBATE-ID</code> — إلغاء نقاش\n\n"
-    "<b>مثال:</b>\n<code>/idea ما رأيكم في الربح من التسويق بالعمولة في 2026؟</code>\n\n"
-    "أو اكتب سؤالك مباشرة في المجموعة وسيتولى المدير توجيهه للنقاش.\n\n"
-    "• <code>/bind</code> — ربط المجموعة يدوياً (يحدث تلقائياً عند إضافة المدير)\n"
-    "• <code>/id</code> — يعرض معرّف المحادثة\n"
-    "• <code>/verify</code> — فحص جاهزية كل البوتات وصلاحياتها"
-)
-
-
-def _chat_id(update: dict) -> str:
-    msg = update.get("message") or update.get("callback_query", {}).get("message") or {}
-    chat = msg.get("chat") or {}
-    return str(chat.get("id", ""))
-
-
-def _text(update: dict) -> str:
-    msg = update.get("message") or {}
-    return (msg.get("text") or "").strip()
+async def _welcome(manager: Manager, chat_id: str, title: str) -> None:
+    await manager._safe_send(chat_id, (  # noqa: SLF001
+        f"🏛️ <b>مرحباً بك في {MANAGER_NAME}</b>"
+        + (f" — «{title}»" if title else "") + "\n"
+        "➖➖➖➖➖➖➖➖\n"
+        "فريق من خمسة محللي سكالبينج على الذهب (XAUUSD):\n"
+        "🏗️ محلل البنية · 🌊 محلل السيولة · 📈 محلل الاتجاه · "
+        "⚡ محلل الزخم · 🛡️ محلل التقلب\n\n"
+        "كل ساعة سأرسل الشارت، أفتح النقاش، ثم أصدر <b>قراراً واحداً</b>: "
+        "صفقة سكالب أو «لا تداول» بسبب واضح.\n\n"
+        "اكتب <code>/run</code> لتشغيل دورة الآن، أو <code>/verify</code> للفحص."
+    ))
 
 
 async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
@@ -114,18 +106,17 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
         log.error("لا يوجد توكن بوت للرد — تجاهل التحديث (%s)", bot_key)
         return
 
-    # ══ حدث عضوية: أُضيف البوت إلى محادثة → ربط تلقائي ══
+    # ══ حدث عضوية: أُضيف المدير إلى مجموعة → ربط تلقائي ══
     mcm = update.get("my_chat_member")
     if mcm and bot_key == "manager":
         chat = mcm.get("chat") or {}
         if chat.get("type") in ("group", "supergroup"):
-            new_status = ((mcm.get("new_chat_member") or {}).get("status"))
-            if new_status in ("member", "administrator", "creator"):
+            status = ((mcm.get("new_chat_member") or {}).get("status"))
+            if status in ("member", "administrator", "creator"):
                 chat_id = str(chat.get("id"))
                 is_new = await manager.bind_chat(chat_id, chat.get("title", ""))
-                log.info("🎉 أُضيف المدير إلى «%s» — ربط تلقائي (%s)",
-                         chat.get("title"), "جديد" if is_new else "محدّث")
-                await _welcome(manager, chat_id, chat.get("title", ""))
+                if is_new:
+                    await _welcome(manager, chat_id, chat.get("title", ""))
         return
 
     text = _text(update)
@@ -137,56 +128,46 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
 
     is_group = chat_type in ("group", "supergroup")
 
-    # في المجموعة: المدير فقط يستجيب لتجنب تكرار الردود
-    if is_group and bot_key != "manager":
+    # في الخاص: المحللون يعرّفون عن أنفسهم فقط، والمدير ينفّذ كل الأوامر
+    if not is_group and bot_key != "manager":
+        cmd, _ = parse_command(text)
+        if cmd in ("start", "help"):
+            a = AGENTS_BY_KEY.get(bot_key)
+            if a:
+                await manager.help_bot.send_message(
+                    chat_id,
+                    f"{a.emoji} <b>{a.name_ar}</b>\n{a.title_ar}\n\n"
+                    f"استراتيجيتي الوحيدة:\n«{a.strategy_ar}»\n\n"
+                    "أعمل داخل مجموعة الفريق؛ أضفني مع بقية المحللين "
+                    "وسيوجّه لي المدير مهامه الساعية.",
+                )
         return
 
-    # في الخاص: بوت العضو يردّ فقط برسائل ترحيب/معرّف — لا نقاشات
-    if not is_group and bot_key != "manager":
-        if parse_command(text)[0] in ("start", "help"):
-            from .roles import AGENTS_BY_KEY as _A
-            agent = _A.get(bot_key)
-            await manager.help_bot.send_message(
-                chat_id,
-                f"{agent.emoji if agent else '🤖'} <b>{agent.name_ar if agent else bot_key}</b>\n"
-                f"{agent.title_ar if agent else ''}\n\n"
-                "أنا عضو في فريق نقاش. أضفني إلى مجموعة النقاش مع بقية الفريق، "
-                "وسيوجّه لي المدير مهامي تلقائياً.\n\n"
-                "للتحكم المباشر، تحدّث مع بوت المدير.",
-            )
-        elif parse_command(text)[0] in ("id", "chatid"):
-            await manager.help_bot.send_message(chat_id, f"🆔 <code>{chat_id}</code>")
+    # في المجموعة: المدير وحده يردّ (لا تكرار)
+    if is_group and bot_key != "manager":
         return
 
     cmd, arg = parse_command(text)
 
-    # ── ربط تلقائي هادئ عند أول رسالة في مجموعة جديدة ─────────────
+    # ── ربط هادئ عند أول رسالة في مجموعة جديدة ─────────────────────
     if is_group and manager.cfg.auto_bind_chat:
-        current = await manager.resolve_chat_id()
-        if current != str(chat_id):
-            is_new = await manager.bind_chat(chat_id, f"chat {chat_id}")
-            if is_new:
-                log.info("🔗 ربط تلقائي عبر رسالة في %s", chat_id)
+        if await manager.resolve_chat_id() != str(chat_id):
+            if await manager.bind_chat(chat_id, f"chat {chat_id}"):
                 await _welcome(manager, chat_id, "")
 
-    # ── أدوات الإعداد (تعمل في المجموعة والخاص) ────────────────────
+    # ── أدوات ────────────────────────────────────────────────────────
     if cmd in ("id", "chatid"):
         await manager.help_bot.send_message(
-            chat_id,
-            f"🆔 معرّف هذه المحادثة: <code>{chat_id}</code>\n"
-            f"النوع: {chat_type}\n"
-            "ضع هذا المعرّف في <code>DEBATE_CHAT_ID</code> ثم أعد تشغيل الخدمة.",
-        )
+            chat_id, f"🆔 معرّف المحادثة: <code>{chat_id}</code>\nالنوع: {chat_type}")
         return
 
     if cmd == "bind":
         if is_group and not await _is_group_admin(manager, chat_id, sender_id):
             await manager.help_bot.send_message(chat_id, "🔒 للمشرفين فقط.")
             return
-        is_new = await manager.bind_chat(chat_id, f"chat {chat_id}")
+        new = await manager.bind_chat(chat_id, f"chat {chat_id}")
         await manager.help_bot.send_message(
-            chat_id, "🔗 رُبطت هذه المجموعة كوجهة النقاش." if is_new
-            else "🔗 هذه المجموعة مربوطة بالفعل.")
+            chat_id, "🔗 رُبطت المجموعة كوجهة التحليل." if new else "🔗 مربوطة بالفعل.")
         return
 
     if cmd == "unbind":
@@ -197,94 +178,92 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
         await manager.help_bot.send_message(chat_id, "🔓 أُلغي الربط.")
         return
 
-    if cmd == "verify":
-        report = await manager.self_check(chat_id=chat_id if is_group else None)
-        await manager.help_bot.send_message(chat_id, report)
-        return
-
-    # ── أوامر النقاش ──────────────────────────────────────────────
-    if cmd == "idea":
-        if not arg:
-            await manager.help_bot.send_message(
-                chat_id, "❗ اكتب الموضوع بعد الأمر. مثال:\n"
-                         "<code>/idea الربح من التسويق بالعمولة في 2026</code>")
-            return
-        debate = await manager.start_debate(arg, chat_id=chat_id, requester=sender_name)
-        await manager.help_bot.send_message(
-            chat_id,
-            f"🚀 بدأ النقاش <code>{debate.id}</code>\n"
-            f"الفريق يعمل الآن… استخدم <code>/status</code> للمتابعة.",
-        )
-        return
-
     if cmd in ("start", "help"):
         await manager.help_bot.send_message(chat_id, HELP_TEXT)
         return
 
     if cmd == "agents":
-        rows = "\n".join(
-            f"{a.emoji} <b>{a.name_ar}</b>\n   {a.title_ar}" for a in DEBATE_ORDER
-        )
-        await manager.help_bot.send_message(chat_id, f"👥 <b>فريق البوتات</b>\n\n{rows}")
+        rows = "\n".join(f"{a.emoji} <b>{a.name_ar}</b>\n   «{a.strategy_ar}»"
+                         for a in DEBATE_ORDER)
+        await manager.help_bot.send_message(
+            chat_id, f"👥 <b>فريق محللي الذهب</b>\n➖➖➖➖➖➖➖➖\n{rows}")
         return
 
-    if cmd == "status":
-        debates = await manager.store.list_debates(limit=10)
-        active = [d for d in debates if d.status in ("queued", "running", "voting")]
-        if not active:
+    if cmd == "verify":
+        await manager.help_bot.send_message(chat_id, await manager.self_check(chat_id))
+        return
+
+    if cmd == "price":
+        try:
+            snap = await manager.feed.snapshot(force=True)
+        except Exception as exc:  # noqa: BLE001
             await manager.help_bot.send_message(
-                chat_id, "💤 لا توجد نقاشات جارية. ابدأ بـ <code>/idea ...</code>")
+                chat_id, f"⚠️ تعذّر جلب السعر: <code>{str(exc)[:150]}</code>")
             return
-        rows = "\n".join(
-            f"• <code>{d.id}</code> — {d.status} (جولة {d.round}) — {d.topic[:50]}"
-            for d in active
+        await manager.help_bot.send_message(
+            chat_id,
+            f"🥇 <b>XAUUSD</b> — {snap.price:,.2f}\n"
+            f"Bid {snap.bid:,.2f} · Ask {snap.ask:,.2f} · سبريد {snap.spread:.2f}$\n"
+            f"ATR(5m) {snap.atr_5m:.2f}$ · RSI(5m) {snap.rsi_5m:.1f}\n"
+            f"EMA9 {snap.ema9:,.2f} · EMA21 {snap.ema21:,.2f} · EMA50 {snap.ema50:,.2f}\n"
+            f"VWAP {snap.vwap:,.2f} · بنية 5m: {snap.structure()}\n"
+            f"المصدر: {snap.source}\n{snap.session}",
         )
-        await manager.help_bot.send_message(chat_id, f"⏳ <b>النقاشات الجارية:</b>\n{rows}")
         return
 
-    if cmd == "debates":
-        debates = await manager.store.list_debates(limit=10)
-        rows = "\n".join(
-            f"• <code>{d.id}</code> — {d.status} — {d.topic[:45]}" for d in debates
-        ) or "لا يوجد"
-        await manager.help_bot.send_message(chat_id, f"🗂️ <b>آخر النقاشات:</b>\n{rows}")
+    if cmd == "chart":
+        try:
+            snap = await manager.feed.snapshot(force=True)
+            from .chart import render_chart
+            tf = arg if arg in ("1m", "5m", "15m") else manager.feed.chart_timeframe(snap)
+            series = {"1m": snap.candles_1m, "5m": snap.candles_5m,
+                      "15m": snap.candles_15m}[tf]
+            png = await asyncio.to_thread(
+                render_chart, series, timeframe=tf, source=snap.source,
+                zones={"supply": snap.swing_highs, "demand": snap.swing_lows},
+                title_ar="شارت الذهب عند الطلب", price=snap.price)
+            await manager.tg.send_photo(  # type: ignore[union-attr]
+                chat_id, png,
+                f"📊 <b>XAUUSD · {tf}</b> — {snap.price:,.2f}\n"
+                f"ATR {snap.atr_5m:.2f}$ · RSI {snap.rsi_5m:.0f} · {snap.session}")
+        except Exception as exc:  # noqa: BLE001
+            await manager.help_bot.send_message(
+                chat_id, f"⚠️ تعذّر إرسال الشارت: <code>{str(exc)[:200]}</code>")
+        return
+
+    if cmd in ("run", "analyze"):
+        await manager.help_bot.send_message(
+            chat_id,
+            "⚙️ <b>بدأت دورة التحليل</b>\n"
+            "سأجلب بيانات الذهب، أختار الفريم، أرسم الشارت، ثم يفتح المحللون "
+            "الخمسة نقاشهم.\n<i>تستغرق 4–6 دقائق في الوضع المجاني.</i>")
+        try:
+            decision = await manager.run_cycle(chat_id, trigger="command")
+            log.info("دورة يدوية من %s: %s", sender_name, decision.direction)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("فشل الدورة اليدوية: %s", exc)
         return
 
     if cmd == "last":
-        debates = [d for d in await manager.store.list_debates(limit=5)
-                   if d.status == "completed"]
-        if not debates:
-            await manager.help_bot.send_message(chat_id, "لا يوجد نقاش مكتمل بعد.")
-            return
-        d = debates[0]
+        await manager.help_bot.send_message(chat_id, await manager.last_report())
+        return
+
+    if cmd == "perf":
+        await manager.help_bot.send_message(chat_id, manager.performance())
+        return
+
+    # رسالة حرّة: لا تشغّل تحليلاً تلقائياً — فقط تذكير لطيف
+    if is_group and not text.startswith("/"):
         await manager.help_bot.send_message(
             chat_id,
-            f"📌 <b>{d.topic}</b>\n\n{d.summary or '—'}\n\n<b>الحكم:</b> {d.verdict or '—'}",
+            "🏛️ أنا مدير مكتب الذهب. لبدء تحليل سكالب استخدم <code>/run</code>\n"
+            "أو <code>/chart</code> لشارت اللحظة · <code>/help</code> لكل الأوامر.",
         )
-        return
-
-    if cmd == "stop":
-        ok = await manager.cancel(arg)
-        await manager.help_bot.send_message(
-            chat_id, "🛑 أُلغي النقاش." if ok else "لم أجد نقاشاً جارياً بهذا المعرّف.")
-        return
-
-    # رسالة حرة في المجموعة → تُعامل كموضوع نقاش (إن كانت جدية بما يكفي)
-    if is_group and not text.startswith("/"):
-        words = len(text.split())
-        if words < 3 and len(text) < 25:
-            await manager.help_bot.send_message(
-                chat_id,
-                "👋 مرحباً! أنا مدير فريق من 5 بوتات متخصصة.\n"
-                "اكتب موضوعاً كاملاً للنقاش، أو ابدأ بـ:\n"
-                "<code>/idea ما رأيكم في الربح من التسويق بالعمولة في 2026؟</code>",
-            )
-            return
-        debate = await manager.start_debate(text, chat_id=chat_id, requester=sender_name)
-        await manager.help_bot.send_message(
-            chat_id, f"🚀 اعتبرتها موضوع نقاش <code>{debate.id}</code> — الفريق يعمل الآن.")
 
 
+# ══════════════════════════════════════════════════════════════════
+#  نقطة نهاية Webhook
+# ══════════════════════════════════════════════════════════════════
 @router.post("/webhook/{bot_key}")
 async def telegram_webhook(
     bot_key: str,
@@ -297,10 +276,10 @@ async def telegram_webhook(
         raise HTTPException(status_code=404, detail="بوت غير معروف")
 
     cfg = app.state.cfg
-    if cfg.webhook_secret and x_telegram_bot_api_secret_token != cfg.webhook_secret:
-        raise HTTPException(status_code=403, detail="secret token غير صالح")
+    if cfg.webhook_secret and cfg.webhook_secret != "change-me-secret":
+        if x_telegram_bot_api_secret_token != cfg.webhook_secret:
+            raise HTTPException(status_code=401, detail="توقيع غير صالح")
 
     update = await request.json()
-    manager: Manager = app.state.manager
-    background.add_task(handle_update, manager, bot_key, update)
+    background.add_task(handle_update, app.state.manager, bot_key, update)
     return {"ok": True}

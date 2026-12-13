@@ -1,66 +1,100 @@
 """
-البوت الرئيسي (Manager) — مدير الأوركسترا.
+مدير مكتب الذهب — عقل الأوركسترا.
 
-مسؤولياته:
-  1. استلام موضوع جديد من المستخدم (تيليجرام أو HTTP).
-  2. إنشاء نقاش + توجيه الأدوار بالترتيب الاستراتيجي (Pipeline).
-  3. الانتظار على الناقل (Pub/Sub) لمساهمات الوكلاء + جمع الإحصاءات.
-  4. عند اختلاف الآراء: جولة نقاش ثانية (Rebuttal) يُحقن فيها الخلاف نفسه.
-  5. التصويت النهائي (Majority Vote) + حسم التعادل برأي المدير.
-  6. إصدار الملخص والحكم النهائي ونشره في المجموعة.
+دورة العمل الكاملة (كل ساعة تلقائياً، أو بالأمر /run):
+  1. يُقرّر الفريم الأنسب بنفسه (1m / 5m / 15m) حسب تقلب السوق.
+  2. يجلب بيانات الذهب الحقيقية (Kraken → Gate → OKX حسب التوفر).
+  3. يرسم الشارت بنفسه ويرسله للمجموعة.
+  4. يحسب الاستراتيجيات الخمس آلياً (أرقام حقيقية، لا تخمين).
+  5. يفتح نقاشاً: كل محلل يشرح إشارته ويصوّت.
+  6. يحسب الإجماع بقواعد صارمة + حق النقض لمحلل التقلب.
+  7. يصدر **قراراً واحداً**: صفقة سكالب كاملة، أو «لا تداول» مع السبب.
+
+مبدأ التصميم: كل قرار قابل للتفسير بأرقام السوق. لا يوجد مسار ينتج
+صفقة بلا إجماع، ولا مسار يخترع سعراً.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
-import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
-from .agent_worker import AgentWorker, tally_votes
+from .chart import render_chart
 from .config import Settings, settings as default_settings
-from .llm import LLMClient, manager_summary
-from .models import (
-    Debate, DebateMessage, MessageType, Stance, VoteRecord,
+from .llm import LLMClient, manager_comment
+from .market import GoldDataFeed, MarketSnapshot
+from .models import Debate
+from .roles import (
+    AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_AVATAR, MANAGER_EMOJI,
+    MANAGER_NAME, MANAGER_SYSTEM,
 )
-from .roles import AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_EMOJI, MANAGER_NAME, Agent
 from .store import Store
+from .strategies import MAX_HOLD_MIN, Consensus, Signal, evaluate_all, reach_consensus
 from .telegram_client import TelegramBot, TelegramError
 
 log = logging.getLogger("manager")
+
+
+@dataclass
+class TradeDecision:
+    """سجل القرار — يُحفظ لكل ساعة (سجل أداء قابل للمراجعة)."""
+    id: str
+    ts: float
+    timeframe: str
+    price: float
+    source: str
+    direction: str
+    trade: bool
+    entry: float = 0.0
+    sl: float = 0.0
+    tp1: float = 0.0
+    tp2: float = 0.0
+    rr: float = 0.0
+    confidence: int = 0
+    reason: str = ""
+    votes: dict[str, str] = field(default_factory=dict)
+    session: str = ""
+    comment: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return self.__dict__.copy()
 
 
 class Manager:
     def __init__(
         self,
         store: Store,
-        workers: dict[str, AgentWorker],
+        workers: dict[str, Any] | None = None,
         telegram: TelegramBot | None = None,
         llm: LLMClient | None = None,
         cfg: Settings | None = None,
     ):
         self.store = store
-        self.workers = workers
+        self.workers = workers or {}
         self.tg = telegram
-        # قناة أوامر التحكم: توكن المدير، وإلا توكن أول وكيل متاح
         self.help_bot = telegram or next(
-            (w.tg for w in workers.values() if w.tg), None)
+            (w.tg for w in self.workers.values() if getattr(w, "tg", None)), None)
         self.llm = llm or LLMClient(cfg)
         self.cfg = cfg or default_settings
-        self._running: dict[str, asyncio.Task] = {}
-        self.stats: dict[str, Any] = {"debates": 0, "failed": 0, "votes_passed": 0}
+        self.feed = GoldDataFeed()
+        self.history: list[TradeDecision] = []
+        self.stats: dict[str, Any] = {
+            "rounds": 0, "trades": 0, "no_trades": 0,
+            "failed": 0, "last_round": 0.0,
+        }
+        self._cycle_lock = asyncio.Lock()
 
     # ══════════════════════════════════════════════════════════════
-    #  ربط المجموعة (تلقائي عند الإضافة)
+    #  ربط المجموعة
     # ══════════════════════════════════════════════════════════════
     async def resolve_chat_id(self) -> str:
-        """المجموعة الفعّالة: من الإعدادات، أو آخر مجموعة رُبطت تلقائياً."""
         if self.cfg.debate_chat_id:
             return self.cfg.debate_chat_id
         return await self.store.get_binding("chat_id") or ""
 
     async def bind_chat(self, chat_id: str, title: str = "") -> bool:
-        """يحفظ المجموعة كوجهة النقاش. يعيد True إذا كان الربط جديداً."""
         prev = await self.store.get_binding("chat_id")
         await self.store.set_binding("chat_id", str(chat_id))
         if title:
@@ -72,359 +106,341 @@ class Manager:
         await self.store.set_binding("chat_id", "")
 
     # ══════════════════════════════════════════════════════════════
-    #  نقطة الدخول: موضوع جديد
+    #  الدورة الكاملة
     # ══════════════════════════════════════════════════════════════
-    async def start_debate(
-        self,
-        topic: str,
-        chat_id: str = "",
-        requester: str = "",
-        *,
-        background: bool = True,
-    ) -> Debate:
-        # في الوضع البطيء (نموذج مجاني بلا مفتاح) نجعلها جولة واحدة
-        rounds = 1 if getattr(self.llm, "slow_mode", False) else self.cfg.max_rounds
+    async def run_cycle(self, chat_id: str = "", trigger: str = "schedule",
+                        timeframe: str = "") -> TradeDecision:
+        """دورة تحليل سكالب واحدة كاملة. محصّنة ضد التزامن (قفل واحد)."""
+        async with self._cycle_lock:
+            started = time.perf_counter()
+            target = chat_id or await self.resolve_chat_id()
+            self.stats["rounds"] += 1
+            self.stats["last_round"] = time.time()
+
+            try:
+                # ① بيانات السوق الحقيقية
+                snap = await self.feed.snapshot(force=True)
+                tf = (timeframe
+                      or (self.cfg.cycle_timeframe
+                          if self.cfg.cycle_timeframe in ("1m", "5m", "15m")
+                          else self.feed.chart_timeframe(snap)))
+
+                # ② الشارت + مقدمة الدورة
+                await self._post_header(target, snap, tf, trigger)
+
+                # ③ الاستراتيجيات الخمس على أفضل فريم يجمع إجماعاً
+                snap, signals, consensus, tf = self._pick_timeframe(snap, tf)
+
+                # ④ النقاش (كل محلل يشرح إشارته في المجموعة)
+                debate = await self._debate(snap, signals, target)
+
+                # ⑤ تعليق المدير (اختياري — له بديل حتمي)
+                comment = await self._comment(debate, consensus)
+
+                # ⑥ القرار النهائي
+                decision = self._build_decision(snap, tf, consensus, comment)
+                await self._post_decision(target, snap, decision, signals, consensus)
+                await self._persist(decision)
+
+                self.stats["trades" if decision.trade else "no_trades"] += 1
+                log.info("🏁 دورة %s: %s · %s · %.1fث", decision.id[:14],
+                         "صفقة" if decision.trade else "لا تداول",
+                         decision.direction, time.perf_counter() - started)
+                return decision
+
+            except Exception as exc:  # noqa: BLE001
+                self.stats["failed"] += 1
+                log.exception("فشل دورة التحليل: %s", exc)
+                await self._safe_send(
+                    target,
+                    f"{MANAGER_EMOJI} <b>{MANAGER_NAME}</b>\n"
+                    f"⚠️ تعذّر إكمال دورة التحليل: <code>{str(exc)[:200]}</code>\n"
+                    "سأعيد المحاولة تلقائياً في الساعة القادمة.")
+                raise
+
+    # ══════════════════════════════════════════════════════════════
+    #  ③ قرار الفريم: المدير يجرّب الفريمات ويختار ما يجمع إجماعاً أقوى
+    # ══════════════════════════════════════════════════════════════
+    def _pick_timeframe(self, base: MarketSnapshot, preferred: str):
+        """
+        المدير يفحص الفريمات (1m / 5m / 15m) بنفس القواعد، ويختار:
+          • صفقة بإجماع أعلى ثقة إن وُجدت في أي فريم،
+          • وإلا الفريم المفضّل مع قرار «لا تداول» وسببه.
+        """
+        order = [preferred] + [t for t in ("5m", "15m", "1m") if t != preferred]
+        results = []
+        for tf in order:
+            try:
+                snap = base if tf == "5m" else base.with_timeframe(tf)
+                sigs = evaluate_all(snap)
+                cons = reach_consensus(sigs)
+                results.append((tf, snap, sigs, cons))
+            except Exception:  # noqa: BLE001
+                continue
+        trades = [r for r in results if r[3].trade]
+        if trades:
+            best = max(trades, key=lambda r: r[3].confidence)
+            log.info("اختيار الفريم: %s (ثقة %d%%) — بدائل: %s", best[0],
+                     best[3].confidence, [(r[0], r[3].trade) for r in results])
+            return best[1], best[2], best[3], best[0]
+        sigs = evaluate_all(base)
+        return base, sigs, reach_consensus(sigs), preferred
+
+    # ══════════════════════════════════════════════════════════════
+    #  ① مقدمة + شارت
+    # ══════════════════════════════════════════════════════════════
+    async def _post_header(self, chat_id: str, snap: MarketSnapshot,
+                           tf: str, trigger: str) -> None:
+        if not (self.tg and chat_id and self.cfg.broadcast_to_group):
+            return
+        hour = time.strftime("%H:%M", time.gmtime())
+        why = ("تقلّب مرتفع نسبياً → فريم 5 دقائق يلتقط الحركة بسرعة"
+               if tf == "5m" else "تقلّب منخفض → فريم 15 دقيقة يعطي إشارات أنظف")
+        caption = (
+            f"{MANAGER_EMOJI} <b>{MANAGER_NAME} — دورة {hour} UTC</b>\n"
+            f"➖➖➖➖➖➖➖➖\n"
+            f"🥇 <b>XAUUSD</b> · السعر <b>{snap.price:,.2f}</b> · "
+            f"سبريد <b>{snap.spread:.2f}$</b>\n"
+            f"⏱️ الفريم المختار: <b>{tf}</b> — {why}\n"
+            f"📊 المصدر: {snap.source} · ATR {snap.atr_5m:.2f}$ · RSI {snap.rsi_5m:.0f}\n"
+            f"🕐 {snap.session}\n"
+            f"بنية 5m: {snap.structure()} · اتجاه 1H: {snap.trend_1h}\n"
+            f"➖➖➖➖➖➖➖➖\n"
+            f"<i>المحللون الخمسة يعملون الآن باستراتيجياتهم…</i>"
+        )
+        try:
+            png = await asyncio.to_thread(
+                render_chart, snap.series_for(tf),
+                timeframe=tf, source=snap.source,
+                zones={"supply": snap.swing_highs, "demand": snap.swing_lows},
+                title_ar=f"دورة {hour} UTC — {snap.session.split('—')[0].strip()}",
+                price=snap.price,
+            )
+            await self.tg.send_photo(chat_id, png, caption)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر إرسال الشارت (%s) — إرسال النص فقط", str(exc)[:100])
+            await self._safe_send(chat_id, caption)
+
+    # ══════════════════════════════════════════════════════════════
+    #  ④ النقاش بين المحللين
+    # ══════════════════════════════════════════════════════════════
+    async def _debate(self, snap: MarketSnapshot, signals: dict[str, Signal],
+                      chat_id: str) -> Debate:
         debate = Debate(
-            topic=topic.strip(),
-            requester=requester,
-            chat_id=chat_id or await self.resolve_chat_id(),
-            max_rounds=rounds,
-            status="queued",
+            topic=(f"سكالب الذهب XAUUSD عند {snap.price:,.2f} — "
+                   f"{snap.session.split('—')[0].strip()}"),
+            chat_id=chat_id, max_rounds=1, status="running",
         )
         await self.store.save_debate(debate)
-        self.stats["debates"] += 1
-        log.info("🎬 نقاش جديد %s — «%s»", debate.id, debate.topic)
 
-        if background:
-            task = asyncio.create_task(self._run(debate.id), name=f"debate-{debate.id}")
-            self._running[debate.id] = task
-        else:
-            await self._run(debate.id)
+        ctx = snap.as_prompt_context()
+        transcript = "أنت أول من يتحدث."
+        ordered = [AGENTS_BY_KEY[k] for k in signals]
+
+        for agent in ordered:
+            sig = signals[agent.key]
+            worker_cls = self.workers.get(agent.key)
+            if worker_cls is None:
+                continue
+            try:
+                with_timeout = await asyncio.wait_for(
+                    worker_cls.contribute(debate, ctx, sig, transcript),
+                    timeout=180,
+                )
+            except asyncio.TimeoutError:
+                log.warning("[%s] تجاوز مهلة النقاش — يُسجّل امتناعاً", agent.key)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                log.exception("[%s] فشل المشاركة: %s", agent.key, str(exc)[:120])
+                continue
+            if with_timeout:
+                o = with_timeout.output
+                transcript += (
+                    f"\n\n[{agent.name_ar}] {o.headline}"
+                    f"\nالإشارة: {o.direction}"
+                    + "".join(f"\n- {pt}" for pt in o.points[:2])
+                )
+
+        debate.status = "completed"
+        debate.finished_at = time.time()
+        await self.store.save_debate(debate)
         return debate
 
-    async def wait(self, debate_id: str, timeout: int = 600) -> Debate | None:
-        task = self._running.get(debate_id)
-        if task:
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            except asyncio.TimeoutError:
-                log.warning("انتهت مهلة انتظار النقاش %s", debate_id)
-        self._running.pop(debate_id, None)
-        return await self.store.get_debate(debate_id)
-
-    # ══════════════════════════════════════════════════════════════
-    #  تنفيذ النقاش الكامل
-    # ══════════════════════════════════════════════════════════════
-    async def _run(self, debate_id: str) -> None:
-        started = time.perf_counter()
+    async def _comment(self, debate: Debate, consensus: Consensus) -> str:
+        """تعليق المدير — يُجرَّب النموذج، وإلا سبب حتمي من الأرقام."""
+        raw = ""
+        if not self.cfg.manager_comment_llm:
+            return ""
         try:
-            debate = await self._require(debate_id)
-            await self._announce_opening(debate)
-
-            # ── الجولة 1: التوجيه التسلسلي (كل وكيل يبني على من سبقه) ──
-            await self.store.update_debate_fields(debate_id, status="running", round=1)
-            await self._run_round(debate_id, round_no=1)
-
-            # ── الجولة 2 عند وجود خلاف جوهري ─────────────────────────
-            debate = await self._require(debate_id)
-            if debate.max_rounds >= 2 and self._has_conflict(debate):
-                await self.store.update_debate_fields(debate_id, round=2)
-                await self._post_manager_note(
-                    debate,
-                    "⚠️ <b>خلاف جوهري بين الأعضاء</b>\n"
-                    f"{self._conflict_digest(debate)}\n\n"
-                    "الجولة الثانية: كل عضو يدافع عن موقفه أو يعدّله بناءً على الحجج المعروضة.",
-                )
-                await self._run_round(
-                    debate_id, round_no=2,
-                    instruction=(
-                        "هذه جولة نقد متبادل. راجع موقفك في ضوء ما قاله زملاؤك: "
-                        "إمّا دافع عنه برقم جديد، أو عدّله واذكر سبب التعديل صراحةً. "
-                        "التركيز على مواضع الخلاف فقط."
-                    ),
-                )
-
-            # ── التصويت النهائي ───────────────────────────────────────
-            await self.store.update_debate_fields(debate_id, status="voting")
-            result = await tally_votes(self.store, debate_id, self.cfg.vote_threshold)
-            if result.yes == result.no and result.yes > 0:
-                # حسم التعادل برأي المدير: يميل للحذر (المحاسب + المحلل)
-                result = result.model_copy(update={"passed": False, "threshold": result.threshold})
-            await self.store.update_debate_fields(
-                debate_id, vote_result=result, votes=result.detail,
-            )
-            if result.passed:
-                self.stats["votes_passed"] += 1
-
-            # ── الملخص والحكم ─────────────────────────────────────────
-            debate = await self._require(debate_id)
-            vote_line = self._vote_line(result)
-            summary, verdict = await manager_summary(
-                debate.topic, debate.transcript(), vote_line, self.llm,
-            )
-            await self.store.update_debate_fields(
-                debate_id,
-                summary=summary,
-                verdict=verdict,
-                status="completed",
-                finished_at=time.time(),
-            )
-            debate = await self._require(debate_id)
-            await self._post_final(debate, verdict, vote_line)
-            log.info("🏁 النقاش %s اكتمل في %.1fث — التصويت: %s",
-                     debate_id, time.perf_counter() - started, vote_line)
-
-        except asyncio.CancelledError:
-            await self.store.update_debate_fields(debate_id, status="failed")
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self.stats["failed"] += 1
-            log.exception("فشل النقاش %s: %s", debate_id, exc)
-            await self.store.update_debate_fields(debate_id, status="failed")
-            debate = await self.store.get_debate(debate_id)
-            if debate:
-                debate.errors.append(str(exc))
-                await self.store.save_debate(debate)
+            raw = await asyncio.wait_for(
+                manager_comment(debate.transcript(limit=6), consensus.line(), self.llm),
+                timeout=45)
+        except Exception:  # noqa: BLE001
+            raw = ""
+        if raw:
+            try:
+                import json
+                import re
+                m = re.search(r"\{.*\}", raw, re.S)
+                if m:
+                    return str(json.loads(m.group(0)).get("comment", ""))[:500]
+            except Exception:  # noqa: BLE001
+                pass
+        return ""
 
     # ══════════════════════════════════════════════════════════════
-    #  جولة واحدة: توجيه + انتظار
+    #  ⑥ القرار
     # ══════════════════════════════════════════════════════════════
-    async def _run_round(
-        self, debate_id: str, round_no: int, instruction: str = "",
-    ) -> None:
-        debate = await self._require(debate_id)
-        expected = {a.key for a in DEBATE_ORDER}
-        received: set[str] = set()
+    def _build_decision(self, snap: MarketSnapshot, tf: str,
+                        c: Consensus, comment: str) -> TradeDecision:
+        return TradeDecision(
+            id=f"trade-{int(time.time())}",
+            ts=time.time(), timeframe=tf, price=snap.price, source=snap.source,
+            direction=c.direction, trade=c.trade,
+            entry=c.entry, sl=c.sl, tp1=c.tp1, tp2=c.tp2, rr=c.rr,
+            confidence=c.confidence, reason=c.reason, votes=c.votes,
+            session=snap.session, comment=comment,
+        )
 
-        # 1) ابذر المهام — وفي الوضع البطيء حرّرها بمعدّل المدى حتى لا تتسابق
-        slow = getattr(self.llm, "slow_mode", False)
-        pace = getattr(self.llm, "pace_seconds", 0) if slow else 0
+    async def _persist(self, d: TradeDecision) -> None:
+        self.history.append(d)
+        try:
+            await self.store.set_binding(f"decision:{d.id}", str(d.as_dict()))
+            await self.store.set_binding("last_decision", d.id)
+        except Exception:  # noqa: BLE001
+            pass
 
-        async def release_tasks() -> None:
-            for agent in DEBATE_ORDER:
-                await self.store.enqueue(agent.key, DebateMessage(
-                    debate_id=debate_id,
-                    sender="manager",
-                    recipient=agent.key,
-                    msg_type=MessageType.TASK,
-                    content=debate.topic,
-                    payload={"instruction": instruction, "round": round_no},
-                    round=round_no,
-                ))
-                if pace:
-                    await asyncio.sleep(pace)
-
-        releaser = asyncio.create_task(release_tasks())
-
-        # 2) استمع للمساهمات (مع سقف يسمح بإكمال المساهمات المتأخرة)
-        timeout = self.cfg.debate_timeout
-        if slow:
-            timeout = max(timeout, int(pace * len(DEBATE_ORDER) + 180))
-        await self._collect_round(debate_id, round_no, expected, received, timeout)
-        if not releaser.done():
-            releaser.cancel()
-
-        # 3) شخّص المتأخرين
-        missing = expected - received
-        if missing:
-            log.warning("أعضاء لم يساهموا في الجولة %d: %s", round_no, missing)
-
-    async def _collect_round(self, debate_id: str, round_no: int,
-                             expected: set[str], received: set[str],
-                             timeout: int | None = None) -> None:
-        """يستمع على الناقل حتى تصل كل المساهمات أو تنتهي المهلة."""
-        deadline = asyncio.get_event_loop().time() + (timeout or self.cfg.debate_timeout)
-        async for msg in self.store.subscribe("manager"):  # type: ignore[misc]
-            if msg.debate_id != debate_id or msg.round != round_no:
-                continue
-            if msg.sender in expected and msg.msg_type == MessageType.MESSAGE:
-                received.add(msg.sender)
-                log.info("📥 جولة %d: وصلت مساهمة %s (%d/%d)",
-                         round_no, msg.sender, len(received), len(expected))
-            if received >= expected:
-                return
-            if asyncio.get_event_loop().time() > deadline:
-                log.warning("انتهت مهلة الجولة %d: %s مفقود",
-                            round_no, expected - received)
-                return
-
-    # ══════════════════════════════════════════════════════════════
-    #  تحليل الخلاف
-    # ══════════════════════════════════════════════════════════════
-    @staticmethod
-    def _has_conflict(debate: Debate) -> bool:
-        stances = {c.agent_key: c.output.stance_enum for c in debate.contributions}
-        if len(stances) < 2:
-            return False
-        values = set(stances.values())
-        # خلاف = وجود موقفين متعارضين فعلياً، وليس صفاً واحداً من المتحفظين
-        return Stance.AGREE in values and (Stance.REJECT in values or
-                                           sum(1 for v in values if v is Stance.CAUTIOUS) >= 1)
-
-    @staticmethod
-    def _conflict_digest(debate: Debate) -> str:
+    async def _post_decision(self, chat_id: str, snap: MarketSnapshot,
+                             d: TradeDecision, signals: dict[str, Signal],
+                             c: Consensus) -> None:
         rows = []
-        for c in debate.contributions:
-            rows.append(f"• {c.emoji} <b>{c.agent_name}</b>: {c.output.stance} — {c.output.headline}")
-        return "\n".join(rows)
+        for key, sig in signals.items():
+            a = AGENTS_BY_KEY[key]
+            mark = {"BUY": "🟢", "SELL": "🔴", "WAIT": "⚪"}[sig.direction]
+            stance = {"BUY": "تأييد شراء", "SELL": "تأييد بيع", "WAIT": "امتناع"}
+            rows.append(f"{mark} {a.emoji} {a.name_ar}: {stance[sig.direction]}"
+                        + (f" ({sig.confidence}%)" if sig.confidence else ""))
+        tally = "\n".join(rows)
 
-    # ══════════════════════════════════════════════════════════════
-    #  رسائل المدير في المجموعة
-    # ══════════════════════════════════════════════════════════════
-    async def _announce_opening(self, debate: Debate) -> None:
-        roster = "\n".join(
-            f"{a.emoji} <b>{a.name_ar}</b> — {a.title_ar}" for a in DEBATE_ORDER
-        )
-        text = (
-            f"{MANAGER_EMOJI} <b>{MANAGER_NAME}</b>\n"
-            f"➖➖➖➖➖➖➖➖\n"
-            f"📌 <b>موضوع النقاش:</b> {debate.topic}\n\n"
-            f"<b>الفريق المشارك:</b>\n{roster}\n\n"
-            f"🎯 <b>خط سير النقاش:</b> تحليل السوق 📊 → زوايا المحتوى ✍️ → "
-            f"الأدوات التقنية 🛠️ → خطة النشر 📣 → الأرقام والميزانية 💰 → تصويت → قرار نهائي.\n"
-            f"<i>معرّف النقاش: {debate.id}</i>"
-        )
-        if getattr(self.llm, "slow_mode", False):
-            text += (
-                "\n\n⏳ <b>الوضع البطيء مفعّل</b> — النموذج المجاني يسمح برد واحد "
-                "كل ~45 ثانية، فسيستغرق النقاش 4–5 دقائق. الفريق يعمل الآن، "
-                "وستصل الرسائل تباعاً."
+        if d.trade:
+            arrow = "🟢 شراء" if d.direction == "BUY" else "🔴 بيع"
+            body = (
+                f"🥇 <b>صفقة الساعة — XAUUSD</b>\n"
+                f"الاتجاه: <b>{arrow}</b>\n"
+                f"➖➖➖➖➖➖➖➖\n"
+                f"📥 الدخول: <b>{d.entry:,.2f}</b>\n"
+                f"🛑 وقف الخسارة: <b>{d.sl:,.2f}</b> "
+                f"(<code>{abs(d.entry - d.sl):.2f}$</code>)\n"
+                f"🎯 الهدف الأول: <b>{d.tp1:,.2f}</b> "
+                f"(<code>{abs(d.tp1 - d.entry):.2f}$</code>)\n"
+                f"🎯 الهدف الثاني: <b>{d.tp2:,.2f}</b>\n"
+                f"⚖️ العائد/الخطر: <b>{d.rr:.2f}</b>\n"
+                f"⏳ أقصى مدة: <b>{MAX_HOLD_MIN} دقيقة</b> ثم إغلاق يدوي\n"
+                f"📊 الثقة: <b>{d.confidence}%</b> · الفريم: {d.timeframe}\n"
             )
-        await self._send(debate, text)
+        else:
+            body = (
+                "🚫 <b>لا تداول هذه الساعة</b>\n"
+                f"السبب: {d.reason}\n"
+                "➖➖➖➖➖➖➖➖\n"
+                "عدم الدخول في سوق بلا حافة إحصائية هو قرار مربح، "
+                "وهو الفرق بين حساب يستمر وحساب يُصفَّر.\n"
+            )
 
-    async def _post_manager_note(self, debate: Debate, text: str) -> None:
-        await self._send(debate, f"{MANAGER_EMOJI} <b>{MANAGER_NAME}</b>\n➖➖➖➖➖➖➖➖\n{text}")
-
-    async def _post_final(self, debate: Debate, verdict: str, vote_line: str) -> None:
-        per_agent = "\n".join(
-            f"{c.emoji} {c.agent_name}: {c.output.stance} ({c.output.confidence}%)"
-            for c in debate.contributions if c.round == debate.contributions[-1].round
-        ) if debate.contributions else ""
         text = (
             f"{MANAGER_EMOJI} <b>{MANAGER_NAME} — القرار النهائي</b>\n"
             f"➖➖➖➖➖➖➖➖\n"
-            f"📌 <b>الموضوع:</b> {debate.topic}\n\n"
-            f"<b>مواقف الأعضاء:</b>\n{per_agent}\n\n"
-            f"🗳️ <b>نتيجة التصويت:</b> {vote_line}\n\n"
-            f"<b>📝 الملخص:</b>\n{debate.summary or '—'}\n\n"
-            f"<b>⚖️ الحكم النهائي:</b> {verdict}\n\n"
-            f"<i>عدد المساهمات: {len(debate.contributions)} · النقاش: {debate.id}</i>"
+            f"{tally}\n"
+            f"➖➖➖➖➖➖➖➖\n"
+            f"{body}"
+            + (f"\n🗣️ <b>تعليق المدير:</b> {d.comment}\n" if d.comment else "")
+            + f"\n🕐 {time.strftime('%H:%M', time.gmtime())} UTC · "
+              f"سعر اللحظة {snap.price:,.2f} · {snap.source}\n"
+              f"<i>السكالب على الذهب يحمل خطراً عالياً — لا تخاطر بما لا تحتمل خسارته.</i>"
         )
-        await self._send(debate, text)
+        await self._safe_send(chat_id, text)
 
-    @staticmethod
-    def _vote_line(result) -> str:
-        status = "✅ مُرِّر" if result.passed else "❌ لم يُمرَّر (أو تعادل)"
-        return (f"{status} — موافق {result.yes} / رافض {result.no} / "
-                f"ممتنع {result.abstain} (الحد: {int(result.threshold * 100)}%)")
-
-    async def _send(self, debate: Debate, text: str) -> None:
-        if not (self.tg and self.cfg.broadcast_to_group and debate.chat_id):
+    # ══════════════════════════════════════════════════════════════
+    #  مساعدات الإرسال
+    # ══════════════════════════════════════════════════════════════
+    async def _safe_send(self, chat_id: str, text: str) -> None:
+        if not (self.tg and self.cfg.broadcast_to_group and chat_id):
+            log.info("(المجموعة غير مضبوطة) %s", text[:120].replace("\n", " "))
             return
         try:
-            await self.tg.send_message(debate.chat_id, text)
+            await self.tg.send_message(chat_id, text)
         except TelegramError as exc:
             log.warning("فشل إرسال رسالة المدير: %s", exc)
 
     # ══════════════════════════════════════════════════════════════
-    #  أدوات التحكم
+    #  أوامر
     # ══════════════════════════════════════════════════════════════
-    async def cancel(self, debate_id: str) -> bool:
-        task = self._running.pop(debate_id, None)
-        if task:
-            task.cancel()
-            await self.store.update_debate_fields(debate_id, status="failed")
-            return True
-        return False
+    async def last_report(self) -> str:
+        if not self.history:
+            return "لا توجد دورة تحليل بعد. استخدم <code>/run</code> لتشغيل واحدة الآن."
+        d = self.history[-1]
+        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(d.ts))
+        if d.trade:
+            return (f"📊 <b>آخر قرار</b> — {when} UTC\n"
+                    f"{'🟢 شراء' if d.direction == 'BUY' else '🔴 بيع'} XAUUSD\n"
+                    f"دخول {d.entry:,.2f} · وقف {d.sl:,.2f} · هدف {d.tp1:,.2f} "
+                    f"· R:R {d.rr:.2f} · ثقة {d.confidence}%")
+        return (f"📊 <b>آخر قرار</b> — {when} UTC\n"
+                f"🚫 لا تداول — {d.reason[:300]}")
 
-    async def _require(self, debate_id: str) -> Debate:
-        debate = await self.store.get_debate(debate_id)
-        if debate is None:
-            raise KeyError(f"نقاش غير موجود: {debate_id}")
-        return debate
+    def performance(self) -> str:
+        total = self.stats["rounds"]
+        if not total:
+            return "لا توجد دورات بعد."
+        tr = self.stats["trades"]
+        return (
+            f"📈 <b>أداء المكتب</b>\n"
+            f"عدد الدورات: {total}\n"
+            f"صفقات صادرة: {tr} ({tr / total * 100:.0f}%)\n"
+            f"قرارات «لا تداول»: {self.stats['no_trades']} "
+            f"({self.stats['no_trades'] / total * 100:.0f}%)\n"
+            f"دورات فاشلة: {self.stats['failed']}\n"
+            f"آخر دورة: {time.strftime('%H:%M', time.gmtime(self.stats['last_round']))} UTC"
+        )
 
-    # ══════════════════════════════════════════════════════════════
-    #  الفحص الذاتي (/verify) — يشخّص كل سبب يمنع البوتات من العمل
-    # ══════════════════════════════════════════════════════════════
     async def self_check(self, chat_id: str | None = None) -> str:
-        rows: list[str] = ["🔍 <b>فحص جاهزية النظام</b>", "➖➖➖➖➖➖➖➖"]
-        ok_icon, bad_icon, warn_icon = "✅", "❌", "⚠️"
-
-        # 1) التوكنات
+        rows = ["🔍 <b>فحص جاهزية مكتب الذهب</b>", "➖➖➖➖➖➖➖➖"]
         missing = self.cfg.missing_tokens
-        rows.append(f"{ok_icon if not missing else bad_icon} التوكنات: "
+        rows.append(("✅" if not missing else "❌") + " التوكنات: "
                     + ("الستة مضبوطة" if not missing else f"ناقص: {', '.join(missing)}"))
+        rows.append(f"🧠 النموذج: {self.cfg.llm_provider_label}")
 
-        # 2) النموذج
-        label = getattr(self.llm, "cfg", self.cfg).llm_provider_label
-        slow = getattr(self.llm, "slow_mode", False)
-        if self.cfg.llm_enabled:
-            rows.append(f"{ok_icon} النموذج: {label}"
-                        + ("  ⏳ (بطيء — رّد كل45ث)" if slow else "  ⚡ (سريع)"))
-            if slow:
-                rows.append("   💡 أضف GROQ_API_KEY مجاناً (console.groq.com/keys) "
-                            "لتصبح الردود فورية وأفضل جودة")
-        else:
-            rows.append(f"{warn_icon} النموذج: وضع تجريبي (قوالب)")
+        # بيانات السوق — الفحص الأهم
+        try:
+            snap = await self.feed.snapshot(force=True)
+            rows.append(f"✅ بيانات الذهب: {snap.source} · {snap.price:,.2f} · "
+                        f"سبريد {snap.spread:.2f}$ · ATR {snap.atr_5m:.2f}$")
+        except Exception as exc:  # noqa: BLE001
+            rows.append(f"❌ تعذّر جلب بيانات الذهب: {str(exc)[:120]}")
 
-        # 3) التخزين
-        store_name = type(self.store).__name__
-        rows.append(
-            f"{ok_icon if store_name == 'RedisStore' else warn_icon} التخزين: {store_name}"
-            + ("" if store_name == "RedisStore"
-               else " — للحالة الدائمة (24/7) استخدم Redis"))
-
-        # 4) المجموعة + الصلاحيات
         target = chat_id or await self.resolve_chat_id()
-        bound = await self.store.get_binding("chat_id")
-        if bound and not self.cfg.debate_chat_id:
-            title_b = await self.store.get_binding("chat_title") or ""
-            rows.append(f"{ok_icon} المجموعة (ربط تلقائي): «{title_b or '—'}» "
-                        f"(<code>{bound}</code>)")
         if not target:
-            rows.append(f"{warn_icon} المجموعة: غير مربوطة — أضف المدير للمجموعة "
-                        "أو أرسل /bind من داخلها")
+            rows.append("⚠️ المجموعة غير مربوطة — أضف المدير للمجموعة")
         elif self.tg:
             try:
                 chat = await self.tg.get_chat(target)
-                title = chat.get("title", "—")
-                rows.append(f"{ok_icon} المجموعة: «{title}» (<code>{target}</code>)")
-                me = await self.tg.get_me()
-                member = await self.tg.get_chat_member(target, int(me["id"]))
-                status = member.get("status")
-                if status in ("administrator", "creator"):
-                    rows.append(f"{ok_icon} المدير مشرف في المجموعة")
-                else:
-                    rows.append(f"{warn_icon} المدير ليس مشرفاً ({status}) — "
-                                "الأفضل ترقيته ليُثبَّت آخر تقرير ولا تُحذف رسائله")
+                rows.append(f"✅ المجموعة: «{chat.get('title', '—')}» "
+                            f"(<code>{target}</code>)")
             except Exception as exc:  # noqa: BLE001
-                rows.append(f"{bad_icon} تعذّر الوصول للمجموعة: {str(exc)[:120]}")
-        else:
-            rows.append(f"{bad_icon} توكن المدير غير مضبوط — لا يمكن فحص المجموعة")
-
-        # 5) الوكلاء
-        running = sum(1 for w in self.workers.values() if w._running)  # noqa: SLF001
-        rows.append(f"{ok_icon if running == 5 else bad_icon} الوكلاء العاملون: {running}/5")
-
-        # 6) المهام المتراكمة
-        depth = await self.store.queue_depth()
-        if depth:
-            rows.append("📥 طوابير: " + " · ".join(f"{k}={v}" for k, v in depth.items()))
-
-        # 7) الإحصاءات
-        rows.append(f"📊 نقاشات: {self.stats['debates']} · فاشلة: {self.stats['failed']} · "
-                    f"تصويتات مُرَّرة: {self.stats['votes_passed']}")
+                rows.append(f"❌ تعذّر الوصول للمجموعة: {str(exc)[:100]}")
+        running = sum(1 for w in self.workers.values() if getattr(w, "_running", False))
+        rows.append(f"{'✅' if running == 5 else '⚠️'} المحللون العاملون: {running}/5")
+        rows.append(f"📊 دورات: {self.stats['rounds']} · صفقات: {self.stats['trades']} "
+                    f"· امتناع: {self.stats['no_trades']} · فشل: {self.stats['failed']}")
         return "\n".join(rows)
 
     def roster(self) -> list[dict[str, Any]]:
         return [
-            {
-                "key": a.key,
-                "name": a.name_ar,
-                "title": a.title_ar,
-                "emoji": a.emoji,
-                "order": a.order,
-                **self.workers[a.key].status(),
-            }
+            {"key": a.key, "name": a.name_ar, "title": a.title_ar,
+             "emoji": a.emoji, "strategy": a.strategy_ar,
+             "avatar": a.avatar}
             for a in DEBATE_ORDER
         ]
+
+    async def cancel(self, debate_id: str) -> bool:  # توافق مع الأوامر القديمة
+        return False

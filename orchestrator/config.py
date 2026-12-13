@@ -35,11 +35,17 @@ def _env_bool(key: str, default: bool = False) -> bool:
 class Settings:
     # ─── توكنات البوتات (6 توكنات من BotFather) ────────────────────────────
     manager_token: str = field(default_factory=lambda: _env("MANAGER_TOKEN"))
-    strategist_token: str = field(default_factory=lambda: _env("STRATEGIST_TOKEN"))
-    content_token: str = field(default_factory=lambda: _env("CONTENT_TOKEN"))
-    tech_token: str = field(default_factory=lambda: _env("TECH_TOKEN"))
-    marketer_token: str = field(default_factory=lambda: _env("MARKETER_TOKEN"))
-    finance_token: str = field(default_factory=lambda: _env("FINANCE_TOKEN"))
+    # أسماء جديدة للفريق، مع قبول أسماء المتغيرات القديمة كاحتياط
+    structure_token: str = field(
+        default_factory=lambda: _env("STRUCTURE_TOKEN") or _env("STRATEGIST_TOKEN"))
+    liquidity_token: str = field(
+        default_factory=lambda: _env("LIQUIDITY_TOKEN") or _env("CONTENT_TOKEN"))
+    trend_token: str = field(
+        default_factory=lambda: _env("TREND_TOKEN") or _env("TECH_TOKEN"))
+    momentum_token: str = field(
+        default_factory=lambda: _env("MOMENTUM_TOKEN") or _env("MARKETER_TOKEN"))
+    volatility_token: str = field(
+        default_factory=lambda: _env("VOLATILITY_TOKEN") or _env("FINANCE_TOKEN"))
 
     # ─── مجموعة النقاش المشتركة (كل البوتات أعضاء فيها) ───────────────────
     debate_chat_id: str = field(default_factory=lambda: _env("DEBATE_CHAT_ID", ""))
@@ -96,6 +102,14 @@ class Settings:
         default_factory=lambda: _env_bool("AUTO_REGISTER_WEBHOOKS", True))
     log_file: str = field(default_factory=lambda: _env("LOG_FILE", "logs/orchestrator.log"))
     admin_ids: str = field(default_factory=lambda: _env("ADMIN_IDS", ""))
+    # ─── محرّك الذهب: دورة كل ساعة ────────────────────────────────────────
+    # تعليق المدير بالنموذج (يستهلك ردّاً إضافياً؛ السبب الحتمي كافٍ افتراضياً)
+    manager_comment_llm: bool = field(
+        default_factory=lambda: _env_bool("MANAGER_COMMENT_LLM", False))
+    auto_cycle: bool = field(default_factory=lambda: _env_bool("AUTO_CYCLE", True))
+    cycle_minute: int = field(default_factory=lambda: _env_int("CYCLE_MINUTE", 2))
+    cycle_timeframe: str = field(default_factory=lambda: _env("CYCLE_TIMEFRAME", "auto"))
+    gold_symbol: str = field(default_factory=lambda: _env("GOLD_SYMBOL", "XAUUSD"))
     # ربط تلقائي بالمجموعة: يكفي إضافة المدير للمجموعة — لا حاجة لـDEBATE_CHAT_ID
     auto_bind_chat: bool = field(default_factory=lambda: _env_bool("AUTO_BIND_CHAT", True))
 
@@ -105,7 +119,7 @@ class Settings:
 
     @property
     def missing_tokens(self) -> list[str]:
-        keys = ["manager", "strategist", "content", "tech", "marketer", "finance"]
+        keys = ["manager", "structure", "liquidity", "trend", "momentum", "volatility"]
         return [k for k in keys if not self.token_for(k)]
 
     @property
@@ -129,11 +143,17 @@ class Settings:
     def token_for(self, bot_key: str) -> str:
         return {
             "manager": self.manager_token,
-            "strategist": self.strategist_token,
-            "content": self.content_token,
-            "tech": self.tech_token,
-            "marketer": self.marketer_token,
-            "finance": self.finance_token,
+            "structure": self.structure_token,
+            "liquidity": self.liquidity_token,
+            "trend": self.trend_token,
+            "momentum": self.momentum_token,
+            "volatility": self.volatility_token,
+            # أسماء قديمة (توافق)
+            "strategist": self.structure_token,
+            "content": self.liquidity_token,
+            "tech": self.trend_token,
+            "marketer": self.momentum_token,
+            "finance": self.volatility_token,
         }.get(bot_key, "")
 
 

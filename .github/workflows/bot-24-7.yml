@@ -1,38 +1,33 @@
 # ═══════════════════════════════════════════════════════════════════════
-#  تشغيل البوتات 24/7 مجاناً على GitHub Actions — بلا سيرفر، بلا بطاقة
+#  مكتب الذهب — تشغيل 24/7 مجاناً على GitHub Actions (XAUUSD Scalping Desk)
 #
-#  كيف يعمل: كل مهمة تشغّل البوت حتى 5 ساعات و50 دقيقة (حد GitHub 6 ساعات)،
-#  ثم تُطلق تشغيلاً جديداً لنفسها (self-dispatch) — فتغطي اليوم بـ4 مهام متعاقبة.
-#  إن انقطعت مهمة، المهمة المجدولة التالية تستأنف خلال ≤6 ساعات، وتيليجرام
-#  يحتفظ بالتحديثات 24 ساعة فلا تضيع رسالة.
+#  كل مهمة تشغّل المكتب حتى 5 ساعات و45 دقيقة ثم تُطلق تشغيلاً جديداً،
+#  فتغطي اليوم بأربع مهام متعاقبة. المجدول الداخلي يفتح دورة تحليل كل ساعة
+#  دقيقةً :02 UTC: شارت → نقاش خمسة محللين → قرار واحد.
 #
-#  الإعداد المطلوب مرة واحدة (5 دقائق):
-#   1) مستودع GitHub **عام (public)** — الدقائق غير محدودة للمستودعات العامة
-#   2) Settings → Secrets and variables → Actions → New repository secret
-#      أضف: MANAGER_TOKEN, STRATEGIST_TOKEN, CONTENT_TOKEN, TECH_TOKEN,
-#           MARKETER_TOKEN, FINANCE_TOKEN, DEBATE_CHAT_ID
-#      (اختياري: GROQ_API_KEY لردود فورية بدل الوضع البطيء)
-#   3) Actions → تبويب Workflows → اختر "bot-24-7" → Run workflow
+#  الأسرار المطلوبة (Settings → Secrets → Actions):
+#    MANAGER_TOKEN, STRUCTURE_TOKEN, LIQUIDITY_TOKEN, TREND_TOKEN,
+#    MOMENTUM_TOKEN, VOLATILITY_TOKEN, DEBATE_CHAT_ID
+#  اختياري: GROQ_API_KEY (ردود فورية) · GEMINI_API_KEY · OPENAI_API_KEY
 # ═══════════════════════════════════════════════════════════════════════
-name: bot-24-7
+name: gold-desk-24-7
 
 on:
   schedule:
-    - cron: "5 */6 * * *"      # كل 6 ساعات (احتياط لو تعطّلت مهمة)
-  workflow_dispatch: {}         # تشغيل يدوي + تشغيل ذاتي بالخلفية
+    - cron: "5 */6 * * *"      # احتياط: كل 6 ساعات
+  workflow_dispatch: {}
 
 permissions:
-  actions: write                # مطلوب لإعادة إطلاق تشغيل جديد
+  actions: write                # لإعادة الإطلاق الذاتي
 
-# مهمة واحدة فقط في وقت واحد — يمنع تعارض getUpdates
 concurrency:
-  group: tg-bot-24-7
+  group: gold-desk-24-7         # نسخة واحدة فقط — يمنع تعارض getUpdates
   cancel-in-progress: false
 
 jobs:
-  run-bot:
+  run-desk:
     runs-on: ubuntu-latest
-    timeout-minutes: 355        # أقل من حد 6 ساعات بقليل
+    timeout-minutes: 355
     steps:
       - name: جلب الكود
         uses: actions/checkout@v4
@@ -50,53 +45,58 @@ jobs:
         run: |
           cat > .env <<EOF
           MANAGER_TOKEN=${{ secrets.MANAGER_TOKEN }}
-          STRATEGIST_TOKEN=${{ secrets.STRATEGIST_TOKEN }}
-          CONTENT_TOKEN=${{ secrets.CONTENT_TOKEN }}
-          TECH_TOKEN=${{ secrets.TECH_TOKEN }}
-          MARKETER_TOKEN=${{ secrets.MARKETER_TOKEN }}
-          FINANCE_TOKEN=${{ secrets.FINANCE_TOKEN }}
+          STRUCTURE_TOKEN=${{ secrets.STRUCTURE_TOKEN }}
+          LIQUIDITY_TOKEN=${{ secrets.LIQUIDITY_TOKEN }}
+          TREND_TOKEN=${{ secrets.TREND_TOKEN }}
+          MOMENTUM_TOKEN=${{ secrets.MOMENTUM_TOKEN }}
+          VOLATILITY_TOKEN=${{ secrets.VOLATILITY_TOKEN }}
           DEBATE_CHAT_ID=${{ secrets.DEBATE_CHAT_ID }}
           GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
           GROQ_MODEL=llama-3.3-70b-versatile
+          GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
           UPDATE_MODE=polling
           AUTO_BIND_CHAT=true
           KEYLESS_LLM=true
           POLL_MANAGER_ONLY=true
-          MAX_ROUNDS=2
-          DEBATE_TIMEOUT=600
+          AUTO_CYCLE=true
+          CYCLE_MINUTE=2
+          CYCLE_TIMEFRAME=auto
+          MANAGER_COMMENT_LLM=false
           LOG_FILE=
           PORT=8000
           EOF
           chmod 600 .env
           echo "✅ كُتب .env ($(wc -l < .env) سطراً)"
 
-      - name: فحص الجاهزية
-        run: python verify_setup.py || echo "⚠️ تحذيرات فقط — نكمل"
-
-      - name: تشغيل البوت (حتى 5س 45د)
-        # 20700 ثانية = 5س45د — نترك هامشاً لخطوة إعادة الإطلاق
+      - name: فحص البيانات والجاهزية
         run: |
-          echo "═══ إثبات الاتصال (يُطبع قبل التشغيل) ═══"
           python - <<'PY'
-          import asyncio, httpx, os
+          import asyncio, sys
+          sys.path.insert(0, ".")
+          from orchestrator.market import GoldDataFeed
           async def main():
-              async with httpx.AsyncClient(timeout=15) as cl:
-                  r = await cl.post(f"https://api.telegram.org/bot{os.environ['MANAGER_TOKEN']}/getMe")
-                  d = r.json()
-                  print("getMe:", d.get("ok"), d.get("result", {}).get("username"))
+              s = await GoldDataFeed().snapshot()
+              print(f"🥇 {s.symbol} = {s.price:,.2f} | {s.source} | "
+                    f"سبريد {s.spread:.2f}$ | ATR {s.atr_5m:.2f}$ | {s.session}")
           asyncio.run(main())
           PY
-          echo "═══ بدء التشغيل الدائم ═══"
+
+      - name: اختبار منطق القرار (بلا شبكة)
+        run: python -m pytest tests/ -q
+
+      - name: تشغيل المكتب (حتى 5س 45د)
+        run: |
+          echo "═══ بدء التشغيل الدائم — دورة تحليل كل ساعة ═══"
           timeout --signal=INT 20700 python run.py || echo "⏹️ انتهت الدورة — إعادة إطلاق"
         env:
           MANAGER_TOKEN: ${{ secrets.MANAGER_TOKEN }}
 
-      - name: إعادة إطلاق ذاتية (دورة جديدة)
+      - name: إعادة إطلاق ذاتية
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "🔁 إطلاق دورة جديدة…"
-          gh workflow run bot-24-7.yml --ref "${GITHUB_REF_NAME}" || \
+          gh workflow run gold-desk-24-7.yml --ref "${GITHUB_REF_NAME}" || \
             echo "⚠️ تعذّر الإطلاق الذاتي — الدورة المجدولة القادمة ستستأنف"

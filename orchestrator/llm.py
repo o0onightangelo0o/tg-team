@@ -18,7 +18,7 @@ import httpx
 
 from .config import Settings, settings as default_settings
 from .models import AgentOutput, Metric
-from .roles import Agent, build_schema_hint
+from .roles import MANAGER_SYSTEM, GoldAgent as Agent, build_schema_hint
 
 log = logging.getLogger("llm")
 
@@ -284,124 +284,169 @@ def parse_agent_output(raw: str) -> AgentOutput:
         confidence = max(10, min(100, confidence))
     except (TypeError, ValueError):
         confidence = 60
+    direction = str(data.get("direction") or "WAIT").upper()
+    if direction not in ("BUY", "SELL", "WAIT"):
+        direction = "WAIT"
+    levels_raw = data.get("levels") or {}
+    levels: dict[str, float] = {}
+    if isinstance(levels_raw, dict):
+        for k in ("entry", "sl", "tp1", "tp2", "rr"):
+            try:
+                if levels_raw.get(k) is not None:
+                    levels[k] = round(float(levels_raw[k]), 2)
+            except (TypeError, ValueError):
+                pass
     return AgentOutput(
         headline=str(data.get("headline") or "بدون عنوان"),
         points=points[:8],
         metrics=metrics[:5],
         recommendation=str(data.get("recommendation") or ""),
-        stance=str(data.get("stance") or "متحفظ"),
+        stance=str(data.get("stance") or "امتناع"),
         confidence=confidence,
+        direction=direction,
+        levels=levels,
     )
 
 
 # ══════════════════════════════════════════════════════════════════
-#  الوضع التجريبي: قوالب محلية (بدون إنترنت)
+#  صياغة الإشارة نصياً — من أرقام حقيقية فقط (لا اختراع)
 # ══════════════════════════════════════════════════════════════════
-def demo_output(agent: Agent, topic: str) -> AgentOutput:
-    t = topic.strip() or "الموضوع المطروح"
-    d = agent.demo
-    fmt = lambda s: s.replace("{topic}", t)  # noqa: E731
-    points = [fmt(p) for p in d["points"]]
-    context_line = f"سياق الموضوع المطروح: «{t}» — ما يلي مبني عليه مباشرة."
-    if not any(t in p for p in points + [fmt(d["headline"])]):
-        points = [context_line, *points]
+STANCE_MAP = {"BUY": "تأييد", "SELL": "تأييد", "WAIT": "امتناع"}
+
+
+def narrative_from_signal(agent: Agent, sig) -> AgentOutput:
+    """
+    تحويل الإشارة الحتمية (Signal) إلى مخرجات عربية جاهزة.
+    هذا المسار يعمل دائماً — حتى لو فشل النموذج اللغوي بالكامل،
+    فتكون الأرقام أرقام السوق الحقيقية لا أرقاماً مولّدة.
+    """
+    from .strategies import BUY, SELL
+
+    stance = STANCE_MAP.get(sig.direction, "امتناع")
+    if sig.direction in (BUY, SELL):
+        headline = (f"{'شراء' if sig.direction == BUY else 'بيع'} من زاوية "
+                    f"{agent.strategy_ar.split('(')[0].strip()} "
+                    f"بدخول {sig.entry:,.2f} ووقف {sig.sl:,.2f}")
+        rec = (f"تنفيذ {'شراء' if sig.direction == BUY else 'بيع'} عند {sig.entry:,.2f}، "
+               f"وقف {sig.sl:,.2f}، هدف أول {sig.tp1:,.2f} "
+               f"(R:R {sig.rr:.2f})، وأقصى مدة 30 دقيقة.")
+    else:
+        headline = f"لا صفقة من زاوية {agent.strategy_ar.split('(')[0].strip()} — الشروط لم تكتمل"
+        rec = "الامتناع: انتظار تحقق شرط الدخول المذكور في النقاط."
+
+    metrics = [
+        Metric(name="الاستراتيجية", value=agent.strategy_ar.split("(")[0].strip(),
+               note=agent.key),
+        Metric(name="الإشارة", value={"BUY": "شراء", "SELL": "بيع"}.get(sig.direction, "لا صفقة"),
+               note=f"ثقة {sig.confidence}%"),
+    ]
+    if sig.entry:
+        metrics.append(Metric(name="وقف الخسارة", value=f"{sig.sl:,.2f}", note="0.6×ATR"))
+        metrics.append(Metric(name="الهدف الأول", value=f"{sig.tp1:,.2f}", note=f"R:R {sig.rr:.2f}"))
+
     return AgentOutput(
-        headline=fmt(d["headline"]),
-        points=points,
-        metrics=[Metric(**{k: fmt(v) for k, v in m.items()}) for m in d["metrics"]],
-        recommendation=fmt(d["recommendation"]),
-        stance=d["stance"],
-        confidence=int(d["confidence"]),
+        headline=headline,
+        points=list(sig.reasons)[:5],
+        metrics=metrics[:4],
+        recommendation=rec,
+        stance=stance,
+        confidence=sig.confidence if sig.direction in (BUY, SELL) else 0,
+        direction=sig.direction,
+        levels=({"entry": round(sig.entry, 2), "sl": round(sig.sl, 2),
+                 "tp1": round(sig.tp1, 2), "tp2": round(sig.tp2, 2),
+                 "rr": sig.rr} if sig.entry else {}),
     )
 
 
 # ══════════════════════════════════════════════════════════════════
-#  توليد مساهمة وكيل (LLM أو تجريبي)
+#  بناء رسالة المهمة (تحقن بيانات السوق + إشارة الاستراتيجية)
 # ══════════════════════════════════════════════════════════════════
-def build_user_prompt(agent: Agent, topic: str, transcript: str,
-                      round_no: int, extra: str = "") -> str:
+def build_user_prompt(agent: Agent, market_ctx: str, sig_text: str,
+                      transcript: str, round_no: int, extra: str = "") -> str:
     return (
-        f"الموضوع المطروح على الفريق:\n«{topic}»\n\n"
-        f"الجولة: {round_no}\n\n"
-        f"ما قيل حتى الآن في النقاش:\n{transcript}\n\n"
+        f"═══ بيانات السوق الحقيقية (اللحظة) ═══\n{market_ctx}\n\n"
+        f"═══ ناتج استراتيجيتك محسوباً آلياً على هذه البيانات ═══\n{sig_text}\n\n"
+        f"═══ ما قاله زملاؤك في هذه الجولة ═══\n{transcript}\n\n"
         f"تخصصك في هذه الجولة: {agent.focus}\n"
-        f"{extra}\n\n"
+        f"{('تعليمات المدير: ' + extra) if extra else ''}\n\n"
+        f"اشرح الإشارة أعلاه بأرقامك أنت، ولا تغيّر اتجاهها ولا مستوياتها.\n\n"
         f"{build_schema_hint()}"
     )
 
 
+# ══════════════════════════════════════════════════════════════════
+#  تشغيل محلل واحد
+# ══════════════════════════════════════════════════════════════════
 async def run_agent(
     agent: Agent,
-    topic: str,
+    market_ctx: str,
+    signal,
     transcript: str,
     round_no: int,
     llm: LLMClient | None = None,
     extra: str = "",
 ) -> tuple[AgentOutput, str, int]:
-    """يعيد (المخرجات، المصدر، الزمن بالمللي ثانية)."""
+    """
+    يعيد (المخرجات، المصدر، الزمن ms).
+    المسار الآمن: الإشارة الحتمية هي الأساس؛ النموذج اللغوي يشرحها فقط.
+    لو فشل النموذج أو أعطى رقماً متناقضاً → نعود للإشارة الحتمية.
+    """
     llm = llm or LLMClient()
     started = time.perf_counter()
-    if llm.enabled:
-        try:
-            # في الوضع البطيء قد ننتظر حتى 75ث + زمن التوليد
-            _timeout = 150.0 if getattr(llm, "slow_mode", False) else None
-            _call = llm.chat(
-                system=agent.system,
-                user=build_user_prompt(agent, topic, transcript, round_no, extra),
-                temperature=0.65,
-            )
-            raw = await (asyncio.wait_for(_call, timeout=_timeout)
-                         if _timeout else _call)
-            out = parse_agent_output(raw)
-            ms = int((time.perf_counter() - started) * 1000)
-            return out, "llm", ms
-        except Exception as exc:  # noqa: BLE001
-            log.warning("[%s] فشل LLM (%s) — استخدام الوضع التجريبي", agent.key, exc)
-            ms = int((time.perf_counter() - started) * 1000)
-            return demo_output(agent, topic), "error", ms
-    # محاكاة زمن تفكير واقعي في الوضع التجريبي — يجعل العرض التفاعلي طبيعياً
-    await asyncio.sleep(0.2)
-    ms = int((time.perf_counter() - started) * 1000)
-    return demo_output(agent, topic), "demo", ms
+    base = narrative_from_signal(agent, signal)
 
-
-# ══════════════════════════════════════════════════════════════════
-#  ملخص المدير النهائي
-# ══════════════════════════════════════════════════════════════════
-async def manager_summary(topic: str, transcript: str, vote_line: str,
-                          llm: LLMClient | None = None) -> tuple[str, str]:
-    """يعيد (ملخص نصي، حكم نهائي)."""
-    llm = llm or LLMClient()
-    fallback_verdict = "نمضي بخطة تنفيذية محدودة (30 يوماً) مع سقف خسارة ومؤشرات نجاح معلنة"
     if not llm.enabled:
-        # ملخص محلي منظّم — مبني على مواقف الأعضاء لا على نص النقاش الخام
-        return (
-            f"<b>ملخص النقاش — {topic}</b>\n"
-            "الفريق تناوب على خمس زوايا: السوق، المحتوى، الأدوات، النشر، والأرقام. "
-            "أبرز ما استقر عليه النقاش:\n"
-            "• <b>الفرصة:</b> زاوية متخصصة ضيقة («أرقام مكشوفة») بدل السوق العام المزدحم.\n"
-            "• <b>الخلاف:</b> سرعة الاختبار المدفوع (المسوق) مقابل سقف خسارة صارم (المحاسب).\n"
-            "• <b>الشرط المشترك:</b> تثبيت قياس SubID قبل أي دولار إعلاني.\n"
-            f"🗳️ {vote_line}",
-            fallback_verdict,
-        )
+        await asyncio.sleep(0.2)
+        return base, "demo", int((time.perf_counter() - started) * 1000)
 
     try:
-        raw = await llm.chat(
-            system=(
-                "أنت مدير فريق بوتات استشارية. لخّص النقاش في 6 أسطر كحد أقصى: "
-                "أين اتفقوا، أين اختلفوا، وما القرار النهائي. لا تخترع أرقاماً."
+        _timeout = 170.0 if getattr(llm, "slow_mode", False) else 75.0
+        raw = await asyncio.wait_for(
+            llm.chat(
+                system=agent.full_system,
+                user=build_user_prompt(agent, market_ctx, signal.as_text(),
+                                       transcript, round_no, extra),
+                temperature=0.5,
             ),
-            user=(
-                f"الموضوع: {topic}\n\nالنقاش:\n{transcript}\n\nالتصويت: {vote_line}\n\n"
-                'أعد JSON: {"summary": "...", "verdict": "..."}'
-            ),
-            json_mode=True,
-            temperature=0.3,
+            timeout=_timeout,
         )
-        data = _extract_json(raw)
-        return str(data.get("summary", "")), str(data.get("verdict", fallback_verdict))
+        out = parse_agent_output(raw)
+        # قيد صارم: النموذج لا يغيّر اتجاه الاستراتيجية
+        if out.direction != base.direction:
+            log.warning("[%s] النموذج غيّر الاتجاه (%s→%s) — قُبل اتجاه الاستراتيجية",
+                        agent.key, out.direction, base.direction)
+            out.direction = base.direction
+            out.stance = base.stance
+        if base.levels:
+            out.levels = base.levels          # الأرقام من السوق لا من النموذج
+        if not out.points:
+            out.points = base.points
+        out.confidence = base.confidence if base.confidence else out.confidence
+        ms = int((time.perf_counter() - started) * 1000)
+        return out, "llm", ms
     except Exception as exc:  # noqa: BLE001
-        log.warning("فشل ملخص المدير: %s", exc)
-        return (f"<b>ملخص النقاش — {topic}</b>\n{transcript[:1500]}\n\n🗳️ {vote_line}",
-                fallback_verdict)
+        log.warning("[%s] فشل النموذج (%s) — إرجاع الإشارة الحتمية", agent.key,
+                    str(exc)[:120])
+        return base, "error", int((time.perf_counter() - started) * 1000)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  تعليق المدير على النقاش (اختياري — له بديل حتمي)
+# ══════════════════════════════════════════════════════════════════
+async def manager_comment(transcript: str, consensus_line: str,
+                          llm: LLMClient | None = None) -> str:
+    """جملة واحدة من المدير تشرح سبب القرار. تعود '' عند التعذّر."""
+    llm = llm or LLMClient()
+    if not llm.enabled:
+        return ""
+    try:
+        return (await llm.chat(
+            system=MANAGER_SYSTEM,
+            user=(f"ملخص نقاش الفريق:\n{transcript[:2500]}\n\n"
+                  f"قرار الإجماع المحسوب آلياً: {consensus_line}\n\n"
+                  'أعد JSON: {"comment": "سطران بالعربية يشرحان سبب القرار وشرط إبطاله"}'),
+            json_mode=True, temperature=0.2, max_tokens=300,
+        ))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("فشل تعليق المدير: %s", str(exc)[:100])
+        return ""
