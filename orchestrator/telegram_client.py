@@ -154,12 +154,49 @@ class TelegramBot:
             log.warning("فشل إرسال الصورة (%s) — إرسال النص فقط", exc)
             raise
 
+    # ── تثبيت الرسائل (صفقة الساعة) ───────────────────────────────
+    async def pin_chat_message(self, chat_id: str | int, message_id: int,
+                               notify: bool = True) -> dict:
+        """يثبّت رسالة في المجموعة — يحتاج أن يكون البوت مشرفاً."""
+        return await self._call("pinChatMessage", {
+            "chat_id": chat_id, "message_id": message_id,
+            "disable_notification": not notify,
+        })
+
+    async def unpin_chat_message(self, chat_id: str | int,
+                                 message_id: int | None = None) -> dict:
+        payload: dict[str, Any] = {"chat_id": chat_id}
+        if message_id:
+            payload["message_id"] = message_id
+        return await self._call("unpinChatMessage", payload)
+
+    async def can_pin(self, chat_id: str | int) -> bool:
+        """هل البوت يملك صلاحية التثبيت في هذه المجموعة؟"""
+        try:
+            me = await self.get_me()
+            member = await self.get_chat_member(chat_id, int(me["id"]))
+            if member.get("status") == "creator":
+                return True
+            return bool(member.get("can_pin_messages"))
+        except Exception:  # noqa: BLE001
+            return False
+
     # ── تحديث الاسم والصورة الرمزية للبوت ─────────────────────────
     async def set_my_name(self, name: str) -> dict:
         return await self._call("setMyName", {"name": name[:64]})
 
     async def set_my_description(self, text: str) -> dict:
+        """الوصف الطويل (يظهر عند فتح المحادثة)."""
         return await self._call("setMyDescription", {"description": text[:512]})
+
+    async def set_my_short_description(self, text: str) -> dict:
+        """الوصف القصير «About» (يظهر في الملف الشخصي وقائمة الأعضاء)."""
+        return await self._call("setMyShortDescription",
+                                {"short_description": text[:120]})
+
+    async def get_my_short_description(self) -> str:
+        r = await self._call("getMyShortDescription")
+        return r.get("short_description", "") or ""
 
     async def set_profile_photo(self, png: bytes, filename: str = "avatar.png") -> dict:
         import json as _json

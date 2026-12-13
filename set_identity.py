@@ -28,6 +28,7 @@ MANAGER_DESC = (
     "مكتب تحليل سكالبينج الذهب XAUUSD — كل ساعة: شارت، نقاش خمسة محللين، "
     "ثم قرار واحد: صفقة سكالب كاملة أو لا تداول."
 )
+MANAGER_SHORT = "مكتب سكالبينج الذهب XAUUSD — قرار واحد كل ساعة"
 
 COMMANDS = [
     {"command": "run", "description": "دورة تحليل كاملة الآن"},
@@ -42,14 +43,17 @@ COMMANDS = [
 
 
 async def apply(check_only: bool = False) -> int:
-    bots = [("manager", f"{MANAGER_NAME} 🏛️", MANAGER_DESC, "manager.png")]
+    bots = [(("manager", f"{MANAGER_NAME} 🏛️", MANAGER_DESC,
+              MANAGER_SHORT, "manager.png"))]
     for a in AGENTS:
         bots.append((a.key, f"{a.name_ar} {a.emoji}",
                      f"{a.title_ar} — استراتيجية: {a.strategy_ar}",
+                     # الوصف القصير «About» — يُحدَّث بدالة منفصلة في تيليجرام
+                     f"{a.emoji} {a.strategy_ar} على الذهب",
                      f"{a.avatar}.png"))
 
     failures = 0
-    for key, name, desc, avatar in bots:
+    for key, name, desc, short, avatar in bots:
         token = settings.token_for(key)
         if not token:
             print(f"⛔ {key}: لا يوجد توكن")
@@ -58,14 +62,20 @@ async def apply(check_only: bool = False) -> int:
         tg = TelegramBot(key, token)
         try:
             me = await tg.get_me()
+            old_short = await tg.get_my_short_description()
             print(f"\n▸ {key} @{me.get('username')}  (الحالي: {me.get('first_name')})")
+            if old_short:
+                print(f"  ℹ️ About القديم: {old_short[:60]}")
             if check_only:
                 continue
             r = await tg.set_my_name(name)
             print(f"  ✅ الاسم: {name}  ({r})")
             if desc:
                 await tg.set_my_description(desc)
-                print(f"  ✅ الوصف: {desc[:60]}…")
+                print(f"  ✅ الوصف الطويل: {desc[:55]}…")
+            if short:
+                await tg.set_my_short_description(short)
+                print(f"  ✅ الوصف القصير (About): {short}")
             png_path = AVATARS / avatar
             if png_path.exists():
                 await tg.set_profile_photo(png_path.read_bytes(), avatar)

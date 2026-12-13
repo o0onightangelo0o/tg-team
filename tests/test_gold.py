@@ -275,12 +275,25 @@ def test_market_context_contains_real_numbers():
     assert "بنية 5m" in ctx
 
 
-def test_large_deviation_is_flagged():
+def test_basis_correction_is_disclosed():
+    """عندما تُصحَّح سلسلة الشموع لتطابق سعر التداول، يجب التصريح بذلك."""
     candles = make_candles(120)
     snap = snap_from(candles)
-    snap.live_xau = snap.price + 30
-    snap.deviation = 30.0
-    assert "غير متزامن" in snap.as_prompt_context()
+    snap.basis = -15.7
+    snap.quote_source = "Swissquote XAU/USD"
+    ctx = snap.as_prompt_context()
+    assert "تصحيح الأساس" in ctx
+    assert "Swissquote" in ctx
+
+
+def test_rebase_aligns_series_to_spot():
+    from orchestrator.market import rebase_to_spot
+    candles = make_candles(60, seed=21)
+    spot = candles[-1].c - 12.5
+    fixed = rebase_to_spot(candles, spot)
+    avg = sum(c.c for c in fixed[-30:]) / 30
+    assert abs(avg - spot) < 0.02
+    assert len(fixed) == len(candles)
 
 
 def test_timeframe_selection_is_deterministic():

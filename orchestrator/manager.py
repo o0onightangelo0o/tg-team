@@ -140,6 +140,8 @@ class Manager:
                 # ⑥ القرار النهائي
                 decision = self._build_decision(snap, tf, consensus, comment)
                 await self._post_decision(target, snap, decision, signals, consensus)
+                # ⑦ تثبيت الصفقة في المجموعة (شارت بمستوياتها + بطاقة القرار)
+                await self._publish_and_pin(target, snap, decision, tf)
                 await self._persist(decision)
 
                 self.stats["trades" if decision.trade else "no_trades"] += 1
@@ -359,6 +361,83 @@ class Manager:
               f"<i>السكالب على الذهب يحمل خطراً عالياً — لا تخاطر بما لا تحتمل خسارته.</i>"
         )
         await self._safe_send(chat_id, text)
+
+    # ══════════════════════════════════════════════════════════════
+    #  ⑦ تثبيت الصفقة: شارت بالمستويات + بطاقة مثبّتة أعلى المجموعة
+    # ══════════════════════════════════════════════════════════════
+    async def _publish_and_pin(self, chat_id: str, snap: MarketSnapshot,
+                               d: TradeDecision, tf: str) -> None:
+        if not (self.tg and chat_id and self.cfg.broadcast_to_group):
+            return
+
+        # صفقة ⇒ شارت بمستوياتها + بطاقة تُثبَّت
+        if d.trade:
+            trade = {"entry": d.entry, "sl": d.sl, "tp1": d.tp1, "tp2": d.tp2,
+                     "direction": d.direction}
+            card = (
+                f"📌 <b>الصفقة المثبّتة — XAUUSD</b>\n"
+                f"{'🟢 شراء' if d.direction == 'BUY' else '🔴 بيع'} · "
+                f"فريم {d.timeframe} · ثقة {d.confidence}%\n"
+                f"➖➖➖➖➖➖➖➖\n"
+                f"📥 دخول <b>{d.entry:,.2f}</b>\n"
+                f"🛑 وقف <b>{d.sl:,.2f}</b> (<code>{abs(d.entry - d.sl):.2f}$</code>)\n"
+                f"🎯 هدف1 <b>{d.tp1:,.2f}</b> · هدف2 <b>{d.tp2:,.2f}</b>\n"
+                f"⚖️ R:R <b>{d.rr:.2f}</b> · ⏳ أقصى مدة <b>{MAX_HOLD_MIN} دقيقة</b>\n"
+                f"🕐 {time.strftime('%H:%M', time.gmtime(d.ts))} UTC · {snap.quote_source}"
+            )
+            try:
+                png = await asyncio.to_thread(
+                    render_chart, snap.series_for(tf), timeframe=tf,
+                    source=snap.source,
+                    zones={"supply": snap.swing_highs, "demand": snap.swing_lows,
+                           "vwap": snap.vwap},
+                    title_ar=f"صفقة الساعة {time.strftime('%H:%M', time.gmtime(d.ts))} UTC",
+                    price=snap.price, trade=trade,
+                )
+                msgs = await self.tg.send_photo(chat_id, png, card)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر إرسال شارت الصفقة (%s) — إرسال البطاقة نصاً",
+                            str(exc)[:90])
+                msgs = await self.tg.send_message(chat_id, card)
+
+            if isinstance(msgs, list):
+                msg_id = msgs[0].get("message_id") if msgs else None
+            elif isinstance(msgs, dict):
+                msg_id = msgs.get("message_id")
+            else:
+                msg_id = None
+            if msg_id:
+                await self._pin(chat_id, msg_id)
+            return
+
+        # لا تداول ⇒ نُزيل تثبيت صفقة سابقة (مدة السكالب انتهت)
+        prev = await self.store.get_binding(f"pin:{chat_id}")
+        if prev:
+            try:
+                await self.tg.unpin_chat_message(chat_id, int(prev))
+                await self.store.set_binding(f"pin:{chat_id}", "")
+                log.info("أُزيل تثبيت الصفقة السابقة %s", prev)
+            except TelegramError:
+                pass
+
+    async def _pin(self, chat_id: str, message_id: int) -> None:
+        """يثبّت الرسالة؛ ويُنزع تثبيت الصفقة السابقة لتبقى واحدة فقط."""
+        prev = await self.store.get_binding(f"pin:{chat_id}")
+        if prev and prev != str(message_id):
+            try:
+                await self.tg.unpin_chat_message(chat_id, int(prev))  # type: ignore[union-attr]
+            except TelegramError:
+                pass
+        try:
+            await self.tg.pin_chat_message(chat_id, message_id)  # type: ignore[union-attr]
+            await self.store.set_binding(f"pin:{chat_id}", str(message_id))
+            log.info("📌 ثُبّتت الصفقة (رسالة %s) في %s", message_id, chat_id)
+        except TelegramError as exc:
+            log.warning("تعذّر تثبيت الصفقة: %s", str(exc)[:120])
+            await self._safe_send(
+                chat_id,
+                "⚠️ لم أستطع تثبيت الصفقة — ارفع البوت إلى <b>مشرف</b> في المجموعة "
+                "مع صلاحية «تثبيت الرسائل» ليُثبَّت شارت الصفقة تلقائياً.")
 
     # ══════════════════════════════════════════════════════════════
     #  مساعدات الإرسال

@@ -1,15 +1,19 @@
 """
 مصدر بيانات الذهب — شموع OHLC حقيقية + سعر لحظي، مع سلاسل احتياط.
 
-المصادر (مجرّبة فعلياً وتعمل):
-  1) Kraken  XAUT/USD  — ذهب موثّق 1:1، شموع 1m/5m/15m/1h  ← الأساس
-  2) Gate.io PAXG/USDT — ذهب موثّق 1:1، شموع 1m/5m/15m/1h  ← احتياط
-  3) OKX     PAXG/USDT — احتياط ثالث
-  4) gold-api.com      — سعر الذهب اللحظي (XAU/USD) للمقارنة والانحراف
+ترتيب المصادر (كلها XAUUSD حقيقي — مطابق لشارت Forex.com):
+  1) Yahoo ذهب COMEX (GC=F) — شموع 1m/5m/15m/1h حقيقية  ← الأساس للشموع
+  2) Kraken XAUT/USD        — ذهب موثّق 1:1                    ← احتياط للشموع
+  3) Gate.io PAXG/USDT      — ذهب موثّق 1:1                    ← احتياط ثانٍ
+  4) OKX PAXG/USDT          — احتياط ثالث
+  5) TradingView OANDA:XAUUSD — سعر السبوت المطابق للشارت المرجعي
+  6) Swissquote XAU/USD     — Bid/Ask من وسيط فوركس حقيقي (سبريد واقعي)
+  7) gold-api.com           — مرجع ثالث
 
-⚠️ صدق تقني: XAUT و PAXG يتتبعان سعر الأونصة عالمياً بفارق بسيط عن XAUUSD
-   في وسيطك (عادة 1–5$). الرموز والأسعار تُعرض بوضوح، والانحراف يُحسب
-   ويُذكر في كل تحليل. هذه الطريقة القياسية لتحليل الذهب من أي بيئة بيانات.
+⚠️ صدق تقني: سعر الذهب ليس رقماً واحداً عالمياً — سبوت OANDA ووسيطك
+   والعقود الآجلة تفترق ببضع دولارات (أساس زمني وتكلفة تمويل). النظام
+   يعتمد سعر TradingView/Swissquote كسعر مرجعي للتحليل، ويعرض الانحراف
+   عن كل مصدر. عند التنفيذ، اضبط المستويات على سعر منصتك.
 
 تُخزّن الشموع في Redis (أو الذاكرة) عند توفرها، ويُستخدم مصدر HTTP دائماً
 لأنه متاح على أي منصة استضافة.
@@ -58,8 +62,10 @@ class MarketSnapshot:
     swing_lows: list[float]
     session: str
     trend_1h: str
-    live_xau: float | None = None
-    deviation: float = 0.0
+    live_xau: float | None = None          # سعر TradingView OANDA:XAUUSD
+    deviation: float = 0.0                 # انحراف سعر الشموع عن السبوت
+    quote_source: str = ""                 # مصدر Bid/Ask
+    basis: float = 0.0                     # فرق السلسلة الأصلية عن سعر التداول
     fetched_at: float = field(default_factory=time.time)
 
     # ── مشتقات مفيدة للمحللين ────────────────────────────────────────
@@ -144,16 +150,12 @@ class MarketSnapshot:
             f"الرمز: {self.symbol} | المصدر: {self.source}\n"
             f"السعر: {self.price:,.2f} | Bid {self.bid:,.2f} / Ask {self.ask:,.2f} "
             f"| السبريد {self.spread:.2f}$\n"
-            + (
-                f"سعر XAU اللحظي المرجعي: {self.live_xau:,.2f} "
-                f"(انحراف {self.deviation:+.2f}$ — فارق كبير، المرجع غير متزامن: "
-                f"اعتمد سعر {self.source} فقط)\n"
-                if self.live_xau and abs(self.deviation) > 15
-                else f"سعر XAU اللحظي المرجعي: {self.live_xau:,.2f} "
-                     f"(انحراف {self.deviation:+.2f}$)\n"
-                if self.live_xau else ""
-            ) +
-            f"ATR(14) 5m = {self.atr_5m:.2f}$ | ATR 1m = {self.atr_1m:.2f}$\n"
+            + (f"سعر التداول المرجعي: {self.quote_source} "
+               f"| Bid {self.bid:,.2f} / Ask {self.ask:,.2f}\n"
+               if self.quote_source else "")
+            + (f"تصحيح الأساس: سلسلة {self.source} انزياحت بـ{self.basis:+.2f}$ "
+               f"لتطابق سعر التداول\n" if abs(self.basis) > 0.5 else "")
+            + f"ATR(14) 5m = {self.atr_5m:.2f}$ | ATR 1m = {self.atr_1m:.2f}$\n"
             f"RSI 5m = {self.rsi_5m:.1f} | RSI 1m = {self.rsi_1m:.1f}\n"
             f"EMA9 {self.ema9:,.2f} | EMA21 {self.ema21:,.2f} | EMA50 {self.ema50:,.2f} "
             f"| EMA200 {self.ema200:,.2f} | VWAP {self.vwap:,.2f}\n"
@@ -170,6 +172,81 @@ class MarketSnapshot:
 #  الجالبون (Fetchers)
 # ══════════════════════════════════════════════════════════════════
 KRAKEN_INTERVALS = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
+
+YF_RANGE = {"1m": "5d", "5m": "5d", "15m": "1mo", "1h": "3mo"}
+YF_INTERVAL = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "60m"}
+YF_HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
+
+
+async def _yahoo_gold(c: httpx.AsyncClient, tf: str) -> tuple[list[Candle], float, float]:
+    """
+    شموع الذهب من COMEX (GC=F) — أقرب تغذية مجانية بلا مفتاح لسلسلة XAUUSD
+    التي تظهر على شارت Forex.com/TradingView. حقيقية بفوليوم حقيقي.
+    """
+    last_exc: Exception | None = None
+    for host in YF_HOSTS:
+        try:
+            r = await c.get(
+                f"{host}/v8/finance/chart/GC%3DF",
+                params={"interval": YF_INTERVAL[tf], "range": YF_RANGE[tf],
+                        "includePrePost": "false"},
+                headers={**HDR, "Accept": "application/json"},
+            )
+            r.raise_for_status()
+            res = r.json()["chart"]["result"][0]
+            ts, q = res["timestamp"], res["indicators"]["quote"][0]
+            candles: list[Candle] = []
+            for i, t in enumerate(ts):
+                o, h, l, cl = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
+                if None in (o, h, l, cl) or not (h > l > 0):
+                    continue
+                vol = q["volume"][i] or 0
+                candles.append(Candle(int(t), float(o), float(h), float(l),
+                                      float(cl), float(vol)))
+            # إسقاط الشمعة الجارية (غير مغلقة) حتى لا تُشوّه البنية
+            step = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}[tf]
+            if candles and time.time() - candles[-1].t < step * 0.95:
+                candles = candles[:-1]
+            if len(candles) < 40:
+                raise ValueError(f"شموع غير كافية: {len(candles)}")
+            px = candles[-1].c
+            return candles, px - 0.15, px + 0.15
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            continue
+    raise last_exc or RuntimeError("Yahoo فشل")
+
+
+async def _tradingview_xau(c: httpx.AsyncClient) -> dict | None:
+    """سعر OANDA:XAUUSD — نفس تغذية الشارت المرجعي."""
+    try:
+        r = await c.get("https://scanner.tradingview.com/symbol",
+                        params={"symbol": "OANDA:XAUUSD",
+                                "fields": "close,open,high,low,change"})
+        d = r.json()
+        return d if isinstance(d, dict) and d.get("close") else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _swissquote_xau(c: httpx.AsyncClient) -> tuple[float, float, float] | None:
+    """Bid/Ask ذهب سبوت من وسيط فوركس حقيقي (Swissquote) — سبريد واقعي."""
+    try:
+        r = await c.get("https://forex-data-feed.swissquote.com/public-quotes/"
+                        "bboquotes/instrument/XAU/USD")
+        rows = r.json()
+        best = None
+        for row in rows:
+            for p in row.get("spreadProfilePrices", []):
+                if p.get("spreadProfile") == "premium" or best is None:
+                    best = p
+                    if p.get("spreadProfile") == "premium":
+                        break
+        if best:
+            return float(best["bid"]), float(best["ask"]), float(best["ask"]) - float(best["bid"])
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 async def _kraken(c: httpx.AsyncClient, tf: str) -> tuple[list[Candle], float, float]:
@@ -237,6 +314,24 @@ def _session_name(ts: float | None = None) -> str:
     return "إغلاق نيويورك/انتقال — سيولة تتراجع، تجنّب الدخول"
 
 
+def rebase_to_spot(candles: list[Candle], spot: float) -> list[Candle]:
+    """
+    يُزيل فرق «الأساس» بين سلسلة الشموع (عقود/رمز موثّق) وسعر السبوت
+    المطابق للشارت المرجعي: انزياح ثابت على آخر 30 شمعة فقط.
+    بهذا تتطابق مستويات الدخول/الوقف/الهدف مع السعر المعروض على شارت
+    Forex.com/TradingView بدل أن تختلف ببضع دولارات.
+    """
+    if not candles or not spot:
+        return candles
+    seg = candles[-30:]
+    shift = spot - sum(c.c for c in seg) / len(seg)
+    if abs(shift) < 0.01:
+        return candles
+    return [Candle(c.t, round(c.o + shift, 2), round(c.h + shift, 2),
+                   round(c.l + shift, 2), round(c.c + shift, 2), c.v)
+            for c in candles]
+
+
 class GoldDataFeed:
     """
     واجهة واحدة تعيد MarketSnapshot كاملة، مع تراجع تلقائي بين المصادر
@@ -262,7 +357,9 @@ class GoldDataFeed:
         async with httpx.AsyncClient(timeout=25, headers=HDR, follow_redirects=True) as c:
             fetch = None
             source = ""
-            for name, fn in (("Kraken XAUT/USD", _kraken), ("Gate.io PAXG/USDT", _gate),
+            for name, fn in (("COMEX Gold GC=F (Yahoo)", _yahoo_gold),
+                             ("Kraken XAUT/USD", _kraken),
+                             ("Gate.io PAXG/USDT", _gate),
                              ("OKX PAXG/USDT", _okx)):
                 try:
                     data = {tf: await fn(c, tf) for tf in ("1m", "5m", "15m", "1h")}
@@ -275,15 +372,46 @@ class GoldDataFeed:
             if fetch is None:
                 raise RuntimeError("تعذّر جلب بيانات الذهب من كل المصادر: " + self.last_error)
 
-            live = await _gold_api(c)
+            # ── سعر التداول المرجعي (مصدر واحد متّسق للسعر وBid/Ask):
+            #    Swissquote (وسيط فوركس، سبريد حقيقي) → TradingView → gold-api
+            sq = await _swissquote_xau(c)
+            tv = await _tradingview_xau(c)
+            ga = await _gold_api(c)
+            if sq:
+                q_bid, q_ask, q_spread = sq
+                spot = (q_bid + q_ask) / 2
+                quote_source = "Swissquote XAU/USD"
+            elif tv:
+                spot = float(tv["close"])
+                q_spread = 0.60
+                q_bid, q_ask = spot - q_spread / 2, spot + q_spread / 2
+                quote_source = "TradingView OANDA:XAUUSD"
+            elif ga:
+                spot = float(ga)
+                q_spread = 0.60
+                q_bid, q_ask = spot - q_spread / 2, spot + q_spread / 2
+                quote_source = "gold-api XAU"
+            else:
+                spot, q_bid, q_ask, q_spread = None, 0.0, 0.0, 0.0
+                quote_source = "—"
 
         c1, bid, ask = fetch["1m"]
         c5 = fetch["5m"][0]
         c15 = fetch["15m"][0]
         c1h = fetch["1h"][0]
-        price = c5[-1].c
-        if not ask:
-            ask, bid = price + 0.05, price - 0.05
+
+        # مطابقة الشموع مع سعر التداول المرجعي (نفس شارت Forex.com)
+        basis = 0.0
+        if spot:
+            basis = spot - sum(x.c for x in c5[-30:]) / len(c5[-30:])
+            c1 = rebase_to_spot(c1, spot)
+            c5 = rebase_to_spot(c5, spot)
+            c15 = rebase_to_spot(c15, spot)
+            c1h = rebase_to_spot(c1h, spot)
+            bid, ask, price = q_bid, q_ask, spot
+        else:
+            price = c5[-1].c
+            bid, ask = price - 0.30, price + 0.30
         closes5 = [x.c for x in c5]
 
         # VWAP على آخر 60 شمعة 5m
@@ -316,8 +444,10 @@ class GoldDataFeed:
             swing_highs=highs, swing_lows=lows,
             session=_session_name(),
             trend_1h=trend_1h,
-            live_xau=live,
-            deviation=(live - price) if live else 0.0,
+            live_xau=spot,
+            deviation=0.0,
+            quote_source=quote_source,
+            basis=basis,
         )
 
     @staticmethod
