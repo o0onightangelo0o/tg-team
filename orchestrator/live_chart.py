@@ -127,13 +127,8 @@ class LiveChart:
                 self.message_id = (r or {}).get("message_id")
                 await self.manager.store.set_binding(
                     f"live_chart:{chat}", str(self.message_id or ""))
-                if self.message_id and self.cfg.pin_trade:
-                    try:
-                        await self.tg.pin_chat_message(chat, self.message_id,
-                                                       notify=False)
-                    except TelegramError as exc:
-                        log.warning("تعذّر تثبيت الشارت الحي: %s", str(exc)[:90])
-                log.info("📈 أُنشئت رسالة الشارت الحي: %s", self.message_id)
+                # ⚠️ لا نُثبّت الشارت: التثبيت مخصّص للصفقة المتفق عليها فقط
+                log.info("📈 أُنشئت رسالة الشارت الحي: %s (غير مثبّتة)", self.message_id)
                 self.updates += 1
                 self.last_update = time.time()
                 return True
@@ -235,7 +230,8 @@ class LiveChart:
             f"<b>آخر قرار:</b> {d_txt}\n"
             f"🕐 <b>{stamp} UTC</b> · تحديث تلقائي كل {self.interval}ث "
             f"(#{self.updates + 1})\n"
-            f"<i>السعر: {snap.quote_source or snap.source} · شموع: {snap.source}</i>"
+            f"<i>السعر: {snap.quote_source or snap.source} · شموع: {snap.source}</i>\n"
+            f"<i>📌 الرسالة المثبّتة = الصفقة المتفق عليها فقط</i>"
         )
 
     async def _post_closed(self, chat: str) -> None:

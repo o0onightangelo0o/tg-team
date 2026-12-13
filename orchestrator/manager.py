@@ -410,18 +410,15 @@ class Manager:
                 await self._pin(chat_id, msg_id)
             return
 
-        # لا تداول ⇒ نُزيل تثبيت صفقة سابقة (مدة السكالب انتهت)
-        prev = await self.store.get_binding(f"pin:{chat_id}")
-        if prev:
-            try:
-                await self.tg.unpin_chat_message(chat_id, int(prev))
-                await self.store.set_binding(f"pin:{chat_id}", "")
-                log.info("أُزيل تثبيت الصفقة السابقة %s", prev)
-            except TelegramError:
-                pass
+        # لا اتفاق ⇒ لا نُثبّت شيئاً ولا نمسّ تثبيتاً قائماً.
+        # (الصفقة المثبّتة تبقى حتى تُستبدل بصفقة جديدة متفق عليها)
+        log.info("لا اتفاق هذه الساعة — لا تثبيت (التثبيت للصفقات فقط)")
 
     async def _pin(self, chat_id: str, message_id: int) -> None:
-        """يثبّت الرسالة؛ ويُنزع تثبيت الصفقة السابقة لتبقى واحدة فقط."""
+        """
+        يُثبّت صفقة الساعة فقط. لا شيء غير الصفقة يُثبَّت في هذه المجموعة.
+        تُنزع الصفقة السابقة لتبقى صفقة واحدة مثبّتة (الأحدث) في الأعلى.
+        """
         prev = await self.store.get_binding(f"pin:{chat_id}")
         if prev and prev != str(message_id):
             try:
