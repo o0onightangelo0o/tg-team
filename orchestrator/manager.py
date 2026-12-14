@@ -84,6 +84,9 @@ class Manager:
         self.feed = GoldDataFeed()
         self.tracker = TradeTracker()
         self.evolver = Evolver()
+        # ربط المخزن: التعلّم وسجل الصفقات يبقيان بعد إعادة التشغيل
+        self.tracker.store = store
+        self.evolver.store = store
         self.history: list[TradeDecision] = []
         self.stats: dict[str, Any] = {
             "rounds": 0, "trades": 0, "no_trades": 0,

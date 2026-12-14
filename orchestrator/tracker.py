@@ -68,6 +68,7 @@ class TradeTracker:
     def __init__(self, path: pathlib.Path | None = None):
         self.path = path or (STATE_DIR / "trades.json")
         self.trades: list[TradeRecord] = []
+        self.store = None            # إن وُجد: السجل يبقى بعد إعادة التشغيل
         self.load()
 
     # ── الحفظ ────────────────────────────────────────────────────
@@ -82,11 +83,34 @@ class TradeTracker:
             log.warning("تعذّر تحميل سجل الصفقات: %s", str(exc)[:90])
 
     def save(self) -> None:
+        payload = [t.as_dict() for t in self.trades[-200:]]
         try:
-            self.path.write_text(json.dumps([t.as_dict() for t in self.trades[-200:]],
-                                            ensure_ascii=False, indent=1))
+            self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=1))
         except Exception as exc:  # noqa: BLE001
             log.warning("تعذّر حفظ سجل الصفقات: %s", str(exc)[:90])
+        if self.store is not None:
+            try:
+                self.store.schedule_state("trades", payload)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر جدولة حفظ السجل: %s", str(exc)[:90])
+
+    async def restore(self) -> None:
+        """يسترجع السجل من المخزن الدائم — شرط استمرار التعلّم بين التشغيلات."""
+        if self.store is None:
+            return
+        try:
+            data = await self.store.load_state("trades")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر استرجاع السجل: %s", str(exc)[:90])
+            return
+        if data:
+            try:
+                self.trades = [TradeRecord(**t) for t in data]
+                log.info("♻️ استُرجع سجل الصفقات: %d صفقة (منها %d مفتوحة)",
+                         len(self.trades),
+                         len([t for t in self.trades if t.status == "OPEN"]))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("سجل دائم تالف: %s", str(exc)[:90])
 
     # ── الفتح ────────────────────────────────────────────────────
     def open_trade(self, decision, snap, contributors: list[str]) -> TradeRecord:

@@ -114,6 +114,22 @@ class Store(ABC):
     async def mark_seen(self, msg_id: str, ttl: int = 3600) -> bool:
         """يعيد True إذا كانت الرسالة جديدة، False إذا سُبقت معالجتها."""
 
+    # ── حالة دائمة (تعلّم/صفقات) ─────────────────────────────────
+    async def save_state(self, name: str, payload: list | dict) -> None:
+        """يحفظ حالة JSON باسم منطقي — تبقى بعد إعادة التشغيل."""
+        return None
+
+    async def load_state(self, name: str) -> list | dict | None:
+        return None
+
+    def schedule_state(self, name: str, payload: list | dict) -> None:
+        """حفظ غير متزامن من كود متزامن (يُستدعى من داخل الحفظ المحلي)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self.save_state(name, payload))
+
     async def close(self) -> None:  # pragma: no cover
         return None
 
@@ -217,6 +233,14 @@ class RedisStore(Store):
     # ── Dedup ─────────────────────────────────────────────────────
     async def mark_seen(self, msg_id: str, ttl: int = 3600) -> bool:
         return bool(await self.redis.set(f"seen:{msg_id}", "1", nx=True, ex=ttl))
+
+    # ── حالة دائمة (تعلّم + صفقات) ────────────────────────────────
+    async def save_state(self, name: str, payload: list | dict) -> None:
+        await self.redis.set(f"gsk:state:{name}", json.dumps(payload, ensure_ascii=False))
+
+    async def load_state(self, name: str) -> list | dict | None:
+        raw = await self.redis.get(f"gsk:state:{name}")
+        return json.loads(raw) if raw else None
 
     async def close(self) -> None:
         await self.redis.aclose()

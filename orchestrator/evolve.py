@@ -144,6 +144,7 @@ class Evolver:
     def __init__(self, path: pathlib.Path | None = None):
         self.path = path or (STATE_DIR / "evolution.json")
         self.members: dict[str, MemberState] = {}
+        self.store = None            # إن وُجد: الحالة تُحفظ هناك فتبقى بعد إعادة التشغيل
         self.load()
 
     # ── الحفظ والتحميل ────────────────────────────────────────────
@@ -168,7 +169,35 @@ class Evolver:
             log.warning("تعذّر تحميل ذاكرة التعلّم (%s) — بداية جديدة", str(exc)[:90])
 
     def save(self) -> None:
-        data = {
+        data = self.to_payload()
+        try:
+            self.path.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر حفظ ذاكرة التعلّم: %s", str(exc)[:90])
+        # حفظ دائم: القرص يُمحى مع كل إعادة تشغيل (GitHub Actions)
+        if self.store is not None:
+            try:
+                self.store.schedule_state("evolution", data)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر جدولة حفظ الذاكرة: %s", str(exc)[:90])
+
+    async def restore(self) -> None:
+        """يسترجع الذاكرة من المخزن الدائم عند الإقلاع (يسبق الملف المحلي)."""
+        if self.store is None:
+            return
+        try:
+            data = await self.store.load_state("evolution")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر استرجاع الذاكرة: %s", str(exc)[:90])
+            return
+        if data:
+            self.load_payload(data)
+            log.info("♻️ استُرعت ذاكرة التعلّم من المخزن الدائم: %s",
+                     ", ".join(f"{r}({m.trades})" for r, m in self.members.items()))
+
+    # ── تفريغ/استرجاع كامل (للحفظ في Redis أو أي مخزن) ────────────
+    def to_payload(self) -> dict:
+        return {
             role: {
                 "params": m.params.dict(), "trades": m.trades, "wins": m.wins,
                 "losses": m.losses, "breakeven": m.breakeven, "r_sum": round(m.r_sum, 3),
@@ -180,10 +209,22 @@ class Evolver:
             }
             for role, m in self.members.items()
         }
-        try:
-            self.path.write_text(json.dumps(data, ensure_ascii=False, indent=1))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("تعذّر حفظ ذاكرة التعلّم: %s", str(exc)[:90])
+
+    def load_payload(self, data: dict) -> None:
+        """يحلّل قاموس الحالة كما يُقرأ من القرص أو من مخزن دائم."""
+        if not isinstance(data, dict):
+            return
+        for role, m in data.items():
+            st = MemberState(role=role,
+                             params=Params.from_dict(m.get("params")))
+            for k in ("trades", "wins", "losses", "breakeven", "r_sum",
+                      "version", "last_learn"):
+                setattr(st, k, m.get(k, getattr(st, k)))
+            st.lessons = [Lesson(**x) for x in m.get("lessons", [])]
+            st.pending = [Lesson(**x) for x in m.get("pending", [])]
+            st.blocked = list(m.get("blocked", []))
+            st.history = m.get("history", [])
+            self.members[role] = st
 
     # ── الوصول ───────────────────────────────────────────────────
     def member(self, role: str) -> MemberState:

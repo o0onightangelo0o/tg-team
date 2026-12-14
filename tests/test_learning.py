@@ -262,3 +262,60 @@ def test_live_price_triggers_timeout(tracker):
     stale = [_c(now - 600, 2000, 2000.1, 1999.9, 2000.5)]
     closed = tracker.scan(stale, now=now, live_price=2000.5)
     assert closed and closed[0].status == "TIME"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  الاستمرارية عبر المخزن (القرص يُمحى بين التشغيلات)
+# ══════════════════════════════════════════════════════════════════
+class _FakeStore:
+    """مخزن دائم في الذاكرة يحاكي Redis."""
+    def __init__(self):
+        self.data: dict = {}
+        self.pending: list = []
+
+    async def save_state(self, name, payload):
+        import json
+        self.data[name] = json.loads(json.dumps(payload))
+
+    async def load_state(self, name):
+        return self.data.get(name)
+
+    def schedule_state(self, name, payload):
+        self.pending.append((name, payload))
+        self.data[name] = payload          # جدولة فورية للاختبار
+
+
+def test_evolver_restores_from_store(tmp_path):
+    store = _FakeStore()
+    e1 = Evolver(tmp_path / "a.json")
+    e1.store = store
+    _feed(e1, "trend", [("LOSS", -1.0)] * 3)
+    e1.record_outcome("trend", "LOSS", -1.0)
+    learned_sl = e1.member("trend").params.SL_ATR
+    assert learned_sl > DEFAULTS["SL_ATR"]
+
+    # محاكاة إعادة تشغيل على قرص فارغ
+    e2 = Evolver(tmp_path / "fresh.json")
+    assert e2.member("trend").trades == 0, "بلا مخزن يبدأ من الصفر"
+    import asyncio
+    e2.store = store
+    asyncio.run(e2.restore())
+    m = e2.member("trend")
+    assert m.trades == 4, "الصفقات تُستعاد"
+    assert m.params.SL_ATR == pytest.approx(learned_sl), "التعلّم يبقى بعد إعادة التشغيل"
+    assert m.blocked == e1.member("trend").blocked
+
+
+def test_tracker_restores_from_store(tmp_path):
+    import asyncio
+    store = _FakeStore()
+    t1 = TradeTracker(tmp_path / "t.json")
+    t1.store = store
+    t1.open_trade(_Decision(id="keep", price=2000, sl=1998, tp1=2002), _Snap(), ["trend"])
+
+    t2 = TradeTracker(tmp_path / "fresh.json")
+    assert t2.trades == []
+    t2.store = store
+    asyncio.run(t2.restore())
+    assert len(t2.trades) == 1 and t2.trades[0].id == "keep"
+    assert t2.stats()["open"] == 1

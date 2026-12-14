@@ -76,6 +76,14 @@ async def lifespan(app: FastAPI):
     manager_tg = TelegramBot("manager", cfg.manager_token) if cfg.manager_token else None
     manager = Manager(store, workers, telegram=manager_tg, llm=llm, cfg=cfg)
 
+    # ── استرجاع الذاكرة الدائمة: تعلّم الفريق وسجل الصفقات ──────────
+    #    (القرص يُمحى مع كل إعادة تشغيل — هذه الخطوة تمنع «فقدان الذاكرة»)
+    try:
+        await manager.evolver.restore()
+        await manager.tracker.restore()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("app").warning("تعذّر استرجاع الحالة الدائمة: %s", str(exc)[:90])
+
     # ── المجدول الساعي: دورة تحليل سكالب كل ساعة (قلب التشغيل 24/7) ──
     scheduler = HourlyScheduler(manager, cfg)
     manager._scheduler = scheduler       # للعرض في /verify
