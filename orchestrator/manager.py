@@ -30,7 +30,9 @@ from .roles import (
     AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_AVATAR, MANAGER_EMOJI,
     MANAGER_NAME, MANAGER_SYSTEM,
 )
+from .evolve import Evolver
 from .store import Store
+from .tracker import TradeTracker
 from .strategies import MAX_HOLD_MIN, Consensus, Signal, evaluate_all, reach_consensus
 from .telegram_client import TelegramBot, TelegramError
 
@@ -57,6 +59,7 @@ class TradeDecision:
     votes: dict[str, str] = field(default_factory=dict)
     session: str = ""
     comment: str = ""
+    hold_min: float = 30.0        # أقصى مدة حمل — من معاملات الأعضاء
 
     def as_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -79,6 +82,8 @@ class Manager:
         self.llm = llm or LLMClient(cfg)
         self.cfg = cfg or default_settings
         self.feed = GoldDataFeed()
+        self.tracker = TradeTracker()
+        self.evolver = Evolver()
         self.history: list[TradeDecision] = []
         self.stats: dict[str, Any] = {
             "rounds": 0, "trades": 0, "no_trades": 0,
@@ -128,7 +133,7 @@ class Manager:
                 # ② الشارت + مقدمة الدورة
                 await self._post_header(target, snap, tf, trigger)
 
-                # ③ الاستراتيجيات الخمس على أفضل فريم يجمع إجماعاً
+                # ③ الاستراتيجيات الخمس بمعاملات كل عضو (المطوّرة ذاتياً)
                 snap, signals, consensus, tf = self._pick_timeframe(snap, tf)
 
                 # ④ النقاش (كل محلل يشرح إشارته في المجموعة)
@@ -140,7 +145,11 @@ class Manager:
                 # ⑥ القرار النهائي
                 decision = self._build_decision(snap, tf, consensus, comment)
                 await self._post_decision(target, snap, decision, signals, consensus)
-                # ⑦ تثبيت الصفقة في المجموعة (شارت بمستوياتها + بطاقة القرار)
+                # ⑦ فتح الصفقة في المتتبّع (لتُغلق بنتيجة وتُعلن)
+                if decision.trade:
+                    decision.hold_min = self._hold_for(consensus)  # type: ignore[attr-defined]
+                    self.tracker.open_trade(decision, snap, consensus.agree)
+                # ⑧ تثبيت الصفقة في المجموعة (شارت بمستوياتها + بطاقة القرار)
                 await self._publish_and_pin(target, snap, decision, tf)
                 await self._persist(decision)
 
@@ -172,11 +181,13 @@ class Manager:
           • وإلا الفريم المفضّل مع قرار «لا تداول» وسببه.
         """
         order = [preferred] + [t for t in ("5m", "15m", "1m") if t != preferred]
+        params_map = {r: self.evolver.params_for(r) for r in
+                      ("structure", "liquidity", "trend", "momentum", "volatility")}
         results = []
         for tf in order:
             try:
                 snap = base if tf == "5m" else base.with_timeframe(tf)
-                sigs = evaluate_all(snap)
+                sigs = evaluate_all(snap, params_map)
                 cons = reach_consensus(sigs)
                 results.append((tf, snap, sigs, cons))
             except Exception:  # noqa: BLE001
@@ -187,7 +198,7 @@ class Manager:
             log.info("اختيار الفريم: %s (ثقة %d%%) — بدائل: %s", best[0],
                      best[3].confidence, [(r[0], r[3].trade) for r in results])
             return best[1], best[2], best[3], best[0]
-        sigs = evaluate_all(base)
+        sigs = evaluate_all(base, params_map)
         return base, sigs, reach_consensus(sigs), preferred
 
     # ══════════════════════════════════════════════════════════════
@@ -361,6 +372,16 @@ class Manager:
               f"<i>السكالب على الذهب يحمل خطراً عالياً — لا تخاطر بما لا تحتمل خسارته.</i>"
         )
         await self._safe_send(chat_id, text)
+
+    def _hold_for(self, consensus) -> float:
+        """أقصى مدة حمل = متوسط ما طوّره المساهمون (بحدود آمنة)."""
+        vals = []
+        for role in (consensus.agree or []):
+            try:
+                vals.append(self.evolver.params_for(role).MAX_HOLD_MIN)
+            except Exception:  # noqa: BLE001
+                pass
+        return round(sum(vals) / len(vals), 1) if vals else float(MAX_HOLD_MIN)
 
     # ══════════════════════════════════════════════════════════════
     #  ⑦ تثبيت الصفقة: شارت بالمستويات + بطاقة مثبّتة أعلى المجموعة

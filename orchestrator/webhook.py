@@ -36,6 +36,9 @@ HELP_TEXT = (
     "• <code>/run</code> — دورة تحليل كاملة الآن\n"
     "• <code>/chart</code> — شارت اللحظة فقط\n"
     "• <code>/price</code> — السعر والمؤشرات الأساسية\n"
+    "• <code>/results</code> — سجل نتائج الصفقات (R · نجاح · توقّع)\n"
+    "• <code>/learn</code> — ما تعلّمه كل عضو بنفسه\n"
+    "• <code>/params</code> — معاملات الأعضاء المطوّرة ذاتياً\n"
     "• <code>/fix</code> — فحص وإصلاح فوري + دورة استئناف\n"
     "• <code>/last</code> — آخر قرار\n"
     "• <code>/perf</code> — أداء المكتب\n"
@@ -301,6 +304,38 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
             log.exception("فشل الاستئناف: %s", exc)
             await manager.help_bot.send_message(
                 chat_id, f"⚠️ تعذّر إكمال الدورة: <code>{str(exc)[:200]}</code>")
+        return
+
+    if cmd in ("results", "trades", "نتائج"):
+        await manager.help_bot.send_message(
+            chat_id, manager.tracker.performance_card()
+            + "\n➖➖➖➖➖➖➖➖\n<b>آخر الصفقات:</b>\n"
+            + manager.tracker.last_report(6))
+        return
+
+    if cmd in ("learn", "lessons", "تعلم"):
+        ev = manager.evolver
+        rows = [ev.summary(role) for role in
+                ("structure", "liquidity", "trend", "momentum", "volatility", "manager")
+                if ev.member(role).trades]
+        body = "\n\n".join(rows) if rows else (
+            "لا توجد دروس بعد — التعلّم يبدأ بعد أول ٣ صفقات مغلقة لكل عضو.")
+        await manager.help_bot.send_message(
+            chat_id, "🧠 <b>ذاكرة التعلّم الذاتي</b>\n➖➖➖➖➖➖➖➖\n" + body)
+        return
+
+    if cmd in ("params", "معاملات"):
+        ev = manager.evolver
+        rows = []
+        for role in ("structure", "liquidity", "trend", "momentum", "volatility"):
+            m = ev.member(role)
+            p_ = m.params
+            rows.append(f"<b>{role}</b> (v{m.version}): وقف {p_.SL_ATR:.2f}×ATR · "
+                        f"هدف1 {p_.TP1_R:.2f}R · هدف2 {p_.TP2_R:.2f}R · "
+                        f"R:R≥{p_.MIN_RR:.2f} · مدة {p_.MAX_HOLD_MIN:.0f}د")
+        await manager.help_bot.send_message(
+            chat_id, "⚙️ <b>معاملات الأعضاء الحالية</b>\n➖➖➖➖➖➖➖➖\n"
+            + "\n".join(rows))
         return
 
     if cmd == "last":

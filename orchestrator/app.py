@@ -27,6 +27,7 @@ from .llm import LLMClient
 from .manager import Manager
 from .poller import LongPoller
 from .live_chart import LiveChart
+from .outcomes import OutcomeWatcher
 from .scheduler import HourlyScheduler
 from .roles import AGENTS_BY_KEY, DEBATE_ORDER
 from .store import build_store
@@ -85,6 +86,11 @@ async def lifespan(app: FastAPI):
     manager.live = live          # يصل عبر /webhook للأزرار
     await live.start()
 
+    # ── مراقب النتائج: يفحص الصفقات المفتوحة ويعلن النتيجة ويتعلّم ──
+    watcher = OutcomeWatcher(manager, cfg)
+    manager.outcomes = watcher
+    await watcher.start()
+
     # ── استقبال التحديثات ────────────────────────────────────────────
     pollers: dict[str, LongPoller] = {}
     if cfg.update_mode == "polling":
@@ -123,6 +129,7 @@ async def lifespan(app: FastAPI):
     app.state.pollers = pollers
     app.state.scheduler = scheduler
     app.state.live = live
+    app.state.outcomes = watcher
 
     # ملخص جاهزية عند الإقلاع
     if cfg.missing_tokens:
@@ -137,6 +144,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("⏹️ إيقاف نظيف…")
+        await watcher.stop()
         await live.stop()
         await scheduler.stop()
         for p in pollers.values():
@@ -175,7 +183,10 @@ async def health(request: Request) -> dict[str, Any]:
         "gold": {"symbol": settings.gold_symbol,
                  "scheduler": request.app.state.scheduler.status(),
                  "live_chart": getattr(request.app.state, "live", None).status()
-                 if getattr(request.app.state, "live", None) else None},
+                 if getattr(request.app.state, "live", None) else None,
+                 "outcomes": getattr(request.app.state, "outcomes", None).status()
+                 if getattr(request.app.state, "outcomes", None) else None,
+                 "trades": request.app.state.manager.tracker.stats()},
         "agents": mgr.roster(),
     }
 

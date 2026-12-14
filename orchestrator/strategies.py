@@ -48,7 +48,8 @@ class Signal:
 
     @property
     def is_trade(self) -> bool:
-        return self.direction in (BUY, SELL) and self.rr >= MIN_RR
+        return (self.direction in (BUY, SELL)
+                and self.rr >= float(self.extra.get("min_rr", MIN_RR)))
 
     @property
     def emoji(self) -> str:
@@ -82,22 +83,25 @@ def _levels(snap: MarketSnapshot) -> tuple[float, float, float]:
 
 def _build(sig: Signal, snap: MarketSnapshot, direction: str,
            stop_ref: float, conf: int, reasons: list[str],
-           invalidates: str) -> Signal:
+           invalidates: str, params=None) -> Signal:
     """
-    يبني صفقة كاملة من مرجع الوقف:
-      LONG  : SL = stop_ref - 0.6×ATR ، TP1 = +1R ، TP2 = +1.6R
-      SHORT : SL = stop_ref + 0.6×ATR
+    يبني صفقة كاملة من مرجع الوقف باستخدام **معاملات العضو** (قابلة للتطوّر):
+      LONG  : SL = stop_ref − SL_ATR×ATR ، TP1 = +TP1_R ، TP2 = +TP2_R
+      SHORT : SL = stop_ref + SL_ATR×ATR
     """
+    sl_atr = getattr(params, "SL_ATR", SL_ATR) or SL_ATR
+    tp1_r = getattr(params, "TP1_R", TP1_R) or TP1_R
+    tp2_r = getattr(params, "TP2_R", TP2_R) or TP2_R
     atr = max(snap.atr_5m, 0.10)
     entry = snap.ask if direction == BUY else snap.bid
     if direction == BUY:
-        sl = stop_ref - SL_ATR * atr
+        sl = stop_ref - sl_atr * atr
         risk = entry - sl
-        tp1, tp2 = entry + TP1_R * risk, entry + TP2_R * risk
+        tp1, tp2 = entry + tp1_r * risk, entry + tp2_r * risk
     else:
-        sl = stop_ref + SL_ATR * atr
+        sl = stop_ref + sl_atr * atr
         risk = sl - entry
-        tp1, tp2 = entry - TP1_R * risk, entry - TP2_R * risk
+        tp1, tp2 = entry - tp1_r * risk, entry - tp2_r * risk
 
     if risk <= 0.05:
         sig.direction = WAIT
@@ -106,6 +110,9 @@ def _build(sig: Signal, snap: MarketSnapshot, direction: str,
         return sig
 
     rr = abs(tp2 - entry) / risk
+    min_rr = getattr(params, "MIN_RR", MIN_RR) or MIN_RR
+    sig.extra["min_rr"] = min_rr
+    sig.extra["max_hold"] = getattr(params, "MAX_HOLD_MIN", MAX_HOLD_MIN) or MAX_HOLD_MIN
     sig.direction = direction
     sig.entry, sig.sl, sig.tp1, sig.tp2 = entry, sl, tp1, tp2
     sig.rr = round(rr, 2)
@@ -126,7 +133,7 @@ def _wait(sig: Signal, why: list[str], invalidation: str = "") -> Signal:
 # ══════════════════════════════════════════════════════════════════
 #  1) محلل البنية — BOS / CHoCH
 # ══════════════════════════════════════════════════════════════════
-def structure_signal(snap: MarketSnapshot) -> Signal:
+def structure_signal(snap: MarketSnapshot, params=None) -> Signal:
     """
     القاعدة المحفوظة:
       • ارسم آخر قمتين وقاعين على 5m (تأرجح k=2).
@@ -153,36 +160,39 @@ def structure_signal(snap: MarketSnapshot) -> Signal:
         conf = 60 + min(20, int((last_close - last_high) / atr * 12))
         if snap.ema9 > snap.ema21:
             conf += 6
-        return _build(sig, snap, BUY, last_low, conf, [
+        return _build(sig, snap, BUY, last_low, conf, reasons=[
             f"إغلاق 5m عند {last_close:,.2f} فوق آخر قمة تأرجح {last_high:,.2f} → كسر بنية صاعد (BOS).",
             f"البنية العامة على 5m: {snap.structure()}.",
             f"الوقف خلف القاع المكسور {last_low:,.2f} بمسافة 0.6×ATR ({0.6 * atr:.2f}$).",
             f"ATR {snap.atr_5m:.2f}$ يجعل مسافة الوقف {abs(snap.ask - (last_low - 0.6 * atr)):.2f}$ — مناسبة لسكالب.",
-        ], f"إغلاق 5m عائداً تحت {last_high:,.2f} يعني كسراً كاذباً (فشل BOS).")
+        ], invalidates=f"إغلاق 5m عائداً تحت {last_high:,.2f} يعني كسراً كاذباً (فشل BOS).",
+            params=params)
 
     if last_close < last_low and last_low - last_close < 1.6 * atr:
         conf = 60 + min(20, int((last_low - last_close) / atr * 12))
         if snap.ema9 < snap.ema21:
             conf += 6
-        return _build(sig, snap, SELL, last_high, conf, [
+        return _build(sig, snap, SELL, last_high, conf, reasons=[
             f"إغلاق 5m عند {last_close:,.2f} تحت آخر قاع تأرجح {last_low:,.2f} → كسر بنية هابط (BOS).",
             f"البنية العامة على 5m: {snap.structure()}.",
             f"الوقف خلف القمة المكسورة {last_high:,.2f} بمسافة 0.6×ATR ({0.6 * atr:.2f}$).",
             f"RSI 5m عند {snap.rsi_5m:.1f} يدعم استمرار الدفع الهابط.",
-        ], f"إغلاق 5m عائداً فوق {last_low:,.2f} يلغي الكسر الهابط.")
+        ], invalidates=f"إغلاق 5m عائداً فوق {last_low:,.2f} يلغي الكسر الهابط.",
+            params=params)
 
     sig.bias = (BUY if last_close > (last_high + last_low) / 2 else SELL)
     return _wait(sig, [
         f"السعر {last_close:,.2f} محصور بين قاع {last_low:,.2f} وقمة {last_high:,.2f}.",
         "لا يوجد كسر بنية (BOS) صاعد أو هابط على 5m — الدخول هنا دخول داخل نطاق عشوائي.",
         f"المسافة للقمة {last_high - last_close:,.2f}$ وللقاع {last_close - last_low:,.2f}$.",
-    ], "كسر أحد الطرفين بإغلاق 5m صريح.")
+    ],
+        invalidation="كسر أحد الطرفين بإغلاق 5m صريح.")
 
 
 # ══════════════════════════════════════════════════════════════════
 #  2) محلل السيولة — العرض/الطلب + VWAP + الكنس
 # ══════════════════════════════════════════════════════════════════
-def liquidity_signal(snap: MarketSnapshot) -> Signal:
+def liquidity_signal(snap: MarketSnapshot, params=None) -> Signal:
     """
     القاعدة المحفوظة:
       • مناطق الطلب = قيعان التأرجح، مناطق العرض = قمم التأرجح.
@@ -216,7 +226,7 @@ def liquidity_signal(snap: MarketSnapshot) -> Signal:
         conf = 72
         if price > vwap:
             conf += 8
-        return _build(sig, snap, BUY, d, conf, [
+        return _build(sig, snap, BUY, d, conf, reasons=[
             f"السعر {price:,.2f} عاد فوق منطقة الطلب {d:,.2f} بعد كنس السيولة تحتها "
             f"(قاع الشمعة {c5[-1].l:,.2f}).",
             f"VWAP عند {vwap:,.2f} — السعر {'فوقه' if price > vwap else 'تحته'} "
@@ -224,19 +234,21 @@ def liquidity_signal(snap: MarketSnapshot) -> Signal:
             f"الوقف أسفل المنطقة بمسافة 0.6×ATR ({0.6 * atr:.2f}$) — تجاوزه يعني فشل المنطقة.",
             f"السبريد {snap.spread:.2f}$ لا يستهلك أكثر من "
             f"{(snap.spread / max(snap.atr_5m, .1) * 100):.0f}% من ATR — مقبول للسكالب.",
-        ], f"إغلاق 5m تحت {d:,.2f} يلغي منطقة الطلب ويحوّلها لمقاومة.")
+        ], invalidates=f"إغلاق 5m تحت {d:,.2f} يلغي منطقة الطلب ويحوّلها لمقاومة.",
+            params=params)
 
     if s is not None and abs(price - s) <= tol and prev_close < s:
         conf = 70
         if price < vwap:
             conf += 8
-        return _build(sig, snap, SELL, s, conf, [
+        return _build(sig, snap, SELL, s, conf, reasons=[
             f"السعر {price:,.2f} ارتد من منطقة العرض {s:,.2f} وأغلق تحتها.",
             f"VWAP عند {vwap:,.2f} — السعر {'تحته (توافق للبيع)' if price < vwap else 'فوقه (تعارض)'}.",
             f"الوقف أعلى المنطقة بمسافة 0.6×ATR ({0.6 * atr:.2f}$).",
             f"أقرب منطقة طلب داعمة: "
             f"{min([l for l in snap.swing_lows if l < price], default=price - 3 * atr):,.2f}$.",
-        ], f"إغلاق 5m فوق {s:,.2f} يلغي منطقة العرض.")
+        ], invalidates=f"إغلاق 5m فوق {s:,.2f} يلغي منطقة العرض.",
+            params=params)
 
     sig.bias = BUY if price > vwap else SELL
     d_txt = (f"أقرب طلب {d:,.2f}$ (يبعد {price - d:,.2f}$)" if d is not None
@@ -247,13 +259,14 @@ def liquidity_signal(snap: MarketSnapshot) -> Signal:
         f"السعر {price:,.2f} ليس على حدود منطقة سيولة قابلة للتداول.",
         f"{d_txt} · {s_txt}",
         f"الشرط: لمس المنطقة بمسافة ≤ {tol:,.2f}$ (0.3×ATR) مع إغلاق تأكيدي.",
-    ], "وصول السعر لمنطقة مع إغلاق تأكيدي.")
+    ],
+        invalidation="وصول السعر لمنطقة مع إغلاق تأكيدي.")
 
 
 # ══════════════════════════════════════════════════════════════════
 #  3) محلل الاتجاه — EMA 9/21/50
 # ══════════════════════════════════════════════════════════════════
-def trend_signal(snap: MarketSnapshot) -> Signal:
+def trend_signal(snap: MarketSnapshot, params=None) -> Signal:
     """
     القاعدة المحفوظة:
       • الترتيب الصاعد: EMA9 > EMA21 > EMA50  →  نبحث عن شراء فقط.
@@ -274,38 +287,43 @@ def trend_signal(snap: MarketSnapshot) -> Signal:
     if e9 > e21 > e50:
         if dist21 <= 0.5 * atr and c5[-1].c > c5[-1].o:
             conf = 74 if price > e50 else 66
-            return _build(sig, snap, BUY, min(c5[-1].l, e21), conf, [
+            return _build(sig, snap, BUY, min(c5[-1].l, e21), conf, reasons=[
                 f"ترتيب صاعد مؤكد: EMA9 {e9:,.2f} > EMA21 {e21:,.2f} > EMA50 {e50:,.2f}.",
                 f"السعر {price:,.2f} ارتد إلى EMA21 بمسافة {dist21:,.2f}$ (≤ 0.5×ATR) "
                 f"وأغلق شمعة خضراء.",
                 "الدخول مع الترند بعد تصحيح — أعلى نسبة نجاح في السكالب.",
                 f"اتجاه 1H: {snap.trend_1h}.",
-            ], f"إغلاق 5m تحت EMA50 ({e50:,.2f}) يقلب الترتيب ويلغي الإشارة.")
+            ], invalidates=f"إغلاق 5m تحت EMA50 ({e50:,.2f}) يقلب الترتيب ويلغي الإشارة.",
+                params=params)
         return _wait(sig, [
             f"الترتيب صاعد (EMA9 {e9:,.2f} > EMA21 {e21:,.2f} > EMA50 {e50:,.2f}) لكن السعر "
             f"يبعد {dist21:,.2f}$ عن EMA21 — دخول الآن مطاردة سعرية لا ارتداد.",
             f"ننتظر عودة السعر إلى {e21:,.2f} (منطقة {e21 - 0.5 * atr:,.2f}–{e21 + 0.5 * atr:,.2f}).",
-        ], "وصول السعر لمنطقة EMA21 مع إغلاق صاعد.")
+        ],
+        invalidation="وصول السعر لمنطقة EMA21 مع إغلاق صاعد.")
 
     if e9 < e21 < e50:
         if dist21 <= 0.5 * atr and c5[-1].c < c5[-1].o:
             conf = 74 if price < e50 else 66
-            return _build(sig, snap, SELL, max(c5[-1].h, e21), conf, [
+            return _build(sig, snap, SELL, max(c5[-1].h, e21), conf, reasons=[
                 f"ترتيب هابط مؤكد: EMA9 {e9:,.2f} < EMA21 {e21:,.2f} < EMA50 {e50:,.2f}.",
                 f"السعر {price:,.2f} ارتد إلى EMA21 بمسافة {dist21:,.2f}$ وأغلق شمعة حمراء.",
                 "البيع مع الترند الهابط بعد تصحيح.",
                 f"اتجاه 1H: {snap.trend_1h}.",
-            ], f"إغلاق 5m فوق EMA50 ({e50:,.2f}) يلغي الإشارة.")
+            ], invalidates=f"إغلاق 5m فوق EMA50 ({e50:,.2f}) يلغي الإشارة.",
+                params=params)
         return _wait(sig, [
             f"الترتيب هابط لكن السعر يبعد {dist21:,.2f}$ عن EMA21 — لا ارتداد بعد.",
             f"ننتظر عودة السعر إلى {e21:,.2f}.",
-        ], "وصول السعر لمنطقة EMA21 مع إغلاق هابط.")
+        ],
+        invalidation="وصول السعر لمنطقة EMA21 مع إغلاق هابط.")
 
     sig.bias = BUY if price > e21 else SELL
     return _wait(sig, [
         f"المتوسطات متشابكة: EMA9 {e9:,.2f} / EMA21 {e21:,.2f} / EMA50 {e50:,.2f}.",
         "تشابك المتوسطات = سوق عرضي؛ استراتيجية الاتجاه لا تعمل هنا إطلاقاً.",
-    ], "ترتيب واضح للمتوسطات الثلاثة.")
+    ],
+        invalidation="ترتيب واضح للمتوسطات الثلاثة.")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -318,7 +336,7 @@ def _rsi_series(candles: list[Candle], period: int = 14) -> list[float]:
     return out
 
 
-def momentum_signal(snap: MarketSnapshot) -> Signal:
+def momentum_signal(snap: MarketSnapshot, params=None) -> Signal:
     """
     القاعدة المحفوظة:
       • شراء: RSI ≤ 30 ثم يبدأ بالصعود (rsi[-1] > rsi[-2]).
@@ -375,8 +393,8 @@ def momentum_signal(snap: MarketSnapshot) -> Signal:
             why.append("دايفرجنس صاعد: قاع سعري أدنى مقابل قاع RSI أعلى — ضعف البائعين.")
         why.append(f"الشمعة الأخيرة: إغلاق {c5[-1].c:,.2f} مقابل افتتاح {c5[-1].o:,.2f}.")
         why.append("الهدف الأول عند 1R — سكالب ارتدادي قصير لا انعكاس ترند.")
-        return _build(sig, snap, BUY, low, conf, why,
-                      f"هبوط RSI تحت {r_prev:.0f} مرة أخرى مع قاع سعري جديد.")
+        return _build(sig, snap, BUY, low, conf, reasons=why, invalidates=f"هبوط RSI تحت {r_prev:.0f} مرة أخرى مع قاع سعري جديد.",
+                      params=params)
 
     if (r >= 68 and r < r_prev) or bear_div:
         conf = 66 + (10 if r >= 75 else 0) + (10 if bear_div else 0)
@@ -387,8 +405,8 @@ def momentum_signal(snap: MarketSnapshot) -> Signal:
             why.append("دايفرجنس هابط: قمة سعرية أعلى مقابل قمة RSI أدنى — ضعف المشترين.")
         why.append(f"الزخم آخر 30 دقيقة: {snap.momentum(6):+.2f}$.")
         why.append("وقف قريب (0.6×ATR) لأن الارتداد قد يفشل سريعاً.")
-        return _build(sig, snap, SELL, high, conf, why,
-                      f"صعود RSI فوق {r_prev:.0f} مع قمة سعرية جديدة.")
+        return _build(sig, snap, SELL, high, conf, reasons=why, invalidates=f"صعود RSI فوق {r_prev:.0f} مع قمة سعرية جديدة.",
+                      params=params)
 
     sig.bias = BUY if r > 55 else SELL if r < 45 else ""
     return _wait(sig, [
@@ -396,7 +414,7 @@ def momentum_signal(snap: MarketSnapshot) -> Signal:
         f"لا دايفرجنس {'صاعد' if not bull_div else ''}{' ولا هابط' if not bear_div else ''} "
         f"صالح على آخر 30 شمعة.",
         f"الزخم آخر 30 دقيقة {snap.momentum(6):+.2f}$ لا يعطي أفضلية لأي اتجاه.",
-    ], "وصول RSI إلى ≤32 أو ≥68 ثم انعكاسه، أو ظهور دايفرجنس.")
+    ], invalidation="وصول RSI إلى ≤32 أو ≥68 ثم انعكاسه، أو ظهور دايفرجنس.")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -421,7 +439,7 @@ def _session_ok(session: str) -> tuple[bool, str]:
     return True, f"{session}: سيولة كافية للسكالب."
 
 
-def volatility_signal(snap: MarketSnapshot) -> Signal:
+def volatility_signal(snap: MarketSnapshot, params=None) -> Signal:
     """
     القاعدة المحفوظة:
       • بولينجر 20/2: لمس الحد السفلي + ATR غير متوسّع → شراء ارتداد.
@@ -448,32 +466,34 @@ def volatility_signal(snap: MarketSnapshot) -> Signal:
             f"ATR الحالي {snap.atr_5m:.2f}$ = {ratio:.1f}× متوسط آخر 30 شمعة.",
             "تقلب منفجر (خبر/انزلاق) — السكالب في هذا الوضع خسارة سبريد مضمونة.",
             sess_note,
-        ], "عودة ATR إلى أقل من 1.3× من متوسطه.")
+        ], invalidation="عودة ATR إلى أقل من 1.3× من متوسطه.")
 
     if not ok_session:
         return _wait(sig, [
             f"النطاق اليومي ضيق: عرض البولينجر {(upper - lower):.2f}$.",
             sess_note,
             f"السعر {price:,.2f} داخل النطاق — لا حافة إحصائية الآن.",
-        ], "دخول جلسة لندن أو نيويورك.")
+        ], invalidation="دخول جلسة لندن أو نيويورك.")
 
     if price <= lower + 0.15 * (upper - lower) and c5[-1].c > c5[-1].o:
         conf = 68 if 0.8 <= ratio <= 1.2 else 60
-        return _build(sig, snap, BUY, c5[-1].l, conf, [
+        return _build(sig, snap, BUY, c5[-1].l, conf, reasons=[
             f"السعر {price:,.2f} على الحد السفلي لبولينجر ({lower:,.2f}) مع إغلاق أخضر.",
             f"عرض النطاق {(upper - lower):.2f}$ وATR {snap.atr_5m:.2f}$ — احتواء منطقي للحركة.",
             sess_note,
             "الهدف عند الوسط (Mid) عملياً = 1R+ في معظم الحالات.",
-        ], f"إغلاق 5m تحت {lower:,.2f} يعني انفجار تقلب لا ارتداد.")
+        ], invalidates=f"إغلاق 5m تحت {lower:,.2f} يعني انفجار تقلب لا ارتداد.",
+            params=params)
 
     if price >= upper - 0.15 * (upper - lower) and c5[-1].c < c5[-1].o:
         conf = 68 if 0.8 <= ratio <= 1.2 else 60
-        return _build(sig, snap, SELL, c5[-1].h, conf, [
+        return _build(sig, snap, SELL, c5[-1].h, conf, reasons=[
             f"السعر {price:,.2f} على الحد العلوي لبولينجر ({upper:,.2f}) مع إغلاق أحمر.",
             f"عرض النطاق {(upper - lower):.2f}$ وATR {snap.atr_5m:.2f}$.",
             sess_note,
             f"المتوسط (Mid) عند {mid:,.2f} هو الهدف المنطقي الأول.",
-        ], f"إغلاق 5m فوق {upper:,.2f} يعني انفجار تقلب صاعد.")
+        ], invalidates=f"إغلاق 5m فوق {upper:,.2f} يعني انفجار تقلب صاعد.",
+            params=params)
 
     pos = (price - lower) / max(upper - lower, 1e-9)
     sig.bias = ""       # محلل التقلب لا ينحاز — وظيفته الفيتو والفلترة
@@ -481,7 +501,8 @@ def volatility_signal(snap: MarketSnapshot) -> Signal:
         f"السعر {price:,.2f} في منتصف بولينجر (الموضع {pos * 100:.0f}% داخل النطاق).",
         f"الحدود: {lower:,.2f} – {upper:,.2f}. لا حافة عند الوسط.",
         sess_note,
-    ], "وصول السعر إلى أحد الحدين بإغلاق تأكيدي.")
+    ],
+        invalidation="وصول السعر إلى أحد الحدين بإغلاق تأكيدي.")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -496,12 +517,16 @@ STRATEGIES = {
 }
 
 
-def evaluate_all(snap: MarketSnapshot) -> dict[str, Signal]:
-    """يشغّل الاستراتيجيات الخمس — كل واحدة معزولة تماماً عن الأخرى."""
+def evaluate_all(snap: MarketSnapshot, params_map: dict | None = None) -> dict[str, Signal]:
+    """
+    يشغّل الاستراتيجيات الخمس — كل واحدة معزولة تماماً عن الأخرى،
+    وبمعاملاتها الخاصة (params_map) التي طوّرها كل عضو بنفسه.
+    """
     out: dict[str, Signal] = {}
+    params_map = params_map or {}
     for key, fn in STRATEGIES.items():
         try:
-            out[key] = fn(snap)
+            out[key] = fn(snap, params_map.get(key))
         except Exception:  # noqa: BLE001
             sig = Signal(key, key)
             sig.direction = WAIT

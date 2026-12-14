@@ -106,6 +106,10 @@ class Settings:
     # تعليق المدير بالنموذج (يستهلك ردّاً إضافياً؛ السبب الحتمي كافٍ افتراضياً)
     manager_comment_llm: bool = field(
         default_factory=lambda: _env_bool("MANAGER_COMMENT_LLM", False))
+    # تتبّع نتائج كل صفقة + مراقب النتائج + التعلّم الذاتي
+    watch_outcomes: bool = field(default_factory=lambda: _env_bool("WATCH_OUTCOMES", True))
+    outcome_interval: int = field(default_factory=lambda: _env_int("OUTCOME_INTERVAL", 60))
+    self_evolve: bool = field(default_factory=lambda: _env_bool("SELF_EVOLVE", True))
     # شارت حي يتحدّث في مكانه (رسالة واحدة مثبّتة) — لا صور جديدة كل مرة
     live_chart: bool = field(default_factory=lambda: _env_bool("LIVE_CHART", True))
     live_chart_interval: int = field(
