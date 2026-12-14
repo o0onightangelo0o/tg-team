@@ -21,7 +21,6 @@ import time
 
 from .config import Settings
 from .manager import Manager
-from .roles import AGENTS_BY_KEY
 from .telegram_client import TelegramBot, TelegramError
 from .webhook import handle_update
 
@@ -43,6 +42,7 @@ class LongPoller:
         self.failures = 0
         self._started_at = time.time()
         self._conflict_streak = 0
+        self.last_error = ""
 
     async def start(self) -> None:
         if self._running:
@@ -113,14 +113,18 @@ class LongPoller:
                     await asyncio.sleep(wait)
                     continue
                 self._conflict_streak = 0
-                if self.failures >= self.cfg.poll_retry_max:
-                    log.error("[%s] تجاوز %d فشلاً متتالياً — إيقاف الاستقصاء",
+                # لا نُوقف الاستقصاء أبداً: التوقّف = فريق أخرس بلا إشارة.
+                # نُبطئ فقط (حتى دقيقتين) ونُعلن الحالة في /health.
+                if self.failures in (self.cfg.poll_retry_max, 10, 50, 100):
+                    log.error("[%s] %d فشلاً — الاستقصاء مستمر بمعدّل أبطأ "
+                              "(لا إيقاف: الصمت أسوأ من الإبطاء)",
                               self.bot_key, self.failures)
-                    return
-                log.warning("[%s] فشل الاستقصاء (%d): %s — إعادة بعد %.0fث",
-                            self.bot_key, self.failures, exc, backoff)
+                else:
+                    log.warning("[%s] فشل الاستقصاء (%d): %s — إعادة بعد %.0fث",
+                                self.bot_key, self.failures, exc, backoff)
+                self.last_error = str(exc)[:160]
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                backoff = min(backoff * 2, 120)
             except Exception as exc:  # noqa: BLE001
                 log.exception("[%s] خطأ غير متوقع في الاستقصاء: %s", self.bot_key, exc)
                 await asyncio.sleep(5)
@@ -129,7 +133,10 @@ class LongPoller:
         return {
             "bot": self.bot_key,
             "running": self._running,
+            "alive": bool(self._task and not self._task.done()),
             "polls": self.polls,
             "failures": self.failures,
             "offset": self._offset,
+            "last_error": self.last_error,
+            "uptime_min": round((time.time() - self._started_at) / 60, 1),
         }

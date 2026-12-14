@@ -23,6 +23,76 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 _FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+# ── النص العربي ────────────────────────────────────────────────
+# Pillow مع RAQM يرسم العربية صحيحة أصلاً (وصل + اتجاه). نستخدمه أولاً،
+# ونلجأ إلى arabic_reshaper فقط إن كان RAQM غائباً — لأن التشكيل اليدوي
+# مع RAQM يُنتج حروفاً مقلوبة ومشوّهة (وقعنا في هذا فعلاً).
+import PIL.features as _pilfeat
+
+_RAQM = bool(_pilfeat.check("raqm"))
+_MANUAL_OK = False
+try:
+    import arabic_reshaper as _reshaper
+
+    import re as _re
+    _MANUAL_OK = True
+
+    _AR_RANGE = r"\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF"
+    _RUN_RE = _re.compile(rf"[{_AR_RANGE}]+|[^\s{_AR_RANGE}]+|\s+")
+
+    def _shape(text: str) -> str:
+        """
+        ترتيب بصري بلا RAQM: نقسّم النص مقاطع (عربي / لاتيني-أرقام / فراغات)
+        ثم نُخرجها بترتيب معكوس لأن العربية تُقرأ من اليمين.
+        المقطع العربي يُوصَل حروفه ويُعكس، واللاتيني يبقى كما هو
+        (يمنع انعكاس الأرقام: 3,692.49 تبقى كما هي).
+        """
+        try:
+            runs = _RUN_RE.findall(str(text))
+            out = []
+            for run in reversed(runs):
+                if _re.match(rf"[{_AR_RANGE}]", run):
+                    out.append(_reshaper.reshape(run)[::-1])
+                else:
+                    out.append(run)
+            return "".join(out)
+        except Exception:      # noqa: BLE001
+            return str(text)
+
+except Exception:              # noqa: BLE001
+    def _shape(text: str) -> str:
+        return str(text)
+
+# العربية تمرّ بعناية مرة واحدة حسب قدرة البيئة
+def ar(text: str) -> str:
+    """يهيّئ العربية للرسم: بلا RAQM نشكّلها يدوياً، ومعه نتركها كما هي."""
+    if _RAQM:
+        return str(text)
+    return _shape(text)
+
+
+def _dir_kwargs() -> dict:
+    """وسائط الاتجاه لـ Pillow: تُستخدم فقط عند توفّر RAQM."""
+    return {"direction": "rtl", "language": "ar"} if _RAQM else {}
+
+
+def text_w(d, text: str, font) -> float:
+    """عرض النص بعد التهيئة — القياس قبل التشكيل كان يقصّ الوسوم."""
+    s = ar(text)
+    try:
+        return d.textlength(s, font=font, **_dir_kwargs())
+    except Exception:          # noqa: BLE001
+        return d.textlength(s, font=font)
+
+
+def draw_text(d, xy, text: str, font, fill, anchor="la") -> None:
+    """رسم نص (عربي أو لاتيني) بالاتجاه الصحيح وبلا قصّ."""
+    s = ar(text)
+    try:
+        d.text(xy, s, font=font, fill=fill, anchor=anchor, **_dir_kwargs())
+    except Exception:          # noqa: BLE001
+        d.text(xy, s, font=font, fill=fill, anchor=anchor)
+
 FONT_CANDIDATES = [
     str(_FONT_DIR / "Tajawal-Bold.ttf"),
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -68,12 +138,7 @@ def _fmt(p: float) -> str:
 
 def _text_ar(img: Image.Image, xy, text: str, font, fill, anchor="la") -> None:
     """نص عربي صحيح الاتجاه (RAQM) مع تراجع آمن."""
-    d = ImageDraw.Draw(img)
-    try:
-        d.text(xy, text, font=font, fill=fill, anchor=anchor,
-               direction="rtl", language="ar")
-    except Exception:  # noqa: BLE001
-        d.text(xy, text, font=font, fill=fill, anchor=anchor)
+    draw_text(ImageDraw.Draw(img), xy, text, font, fill, anchor)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -188,11 +253,14 @@ def render_chart(
 
     box_w, box_h = 148, 40
     bx0, by0 = width - pad_r - box_w + 6, 11
+    # العنوان العربي: نترك له مساحته يمين البطاقة (أو أعلى الصورة إن ضاقت)
+    _title_w = text_w(d, title_ar, _font(16))
+    _title_x = bx0 - 14
     d.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], 7,
                         fill=UP if last.c >= last.o else DOWN)
     d.text((bx0 + box_w / 2, by0 + box_h / 2), _fmt(price), font=_font(23),
            fill="#04141a", anchor="mm")
-    _text_ar(img, (bx0 - 14, 26), title_ar, _font(16), DIM, anchor="ra")
+    _text_ar(img, (_title_x, 26), title_ar, _font(16), DIM, anchor="ra")
 
     # ══ نطاق السعر — من الشموع فقط (مناطق بعيدة تُهمَل) ═══════════
     hi = max(c.h for c in candles)
@@ -232,13 +300,19 @@ def render_chart(
         y = y_of(lvl)
         d.rectangle([pad_l, y - 4, pad_l + plot_w, y + 4], fill="#2a1317")
         d.line([pad_l, y, pad_l + plot_w, y], fill=SUPPLY, width=1)
-        d.text((pad_l + 6, y - 6), f"عرض {_fmt(lvl)}", font=_font(11), fill="#ff8a8a")
+        _tag = f"عرض {_fmt(lvl)}"
+        _tw = text_w(d, _tag, _font(11)) + 10
+        d.rectangle([pad_l + 2, y - 9, pad_l + 2 + _tw, y + 2], fill="#2a1317")
+        draw_text(d, (pad_l + 2 + _tw / 2, y - 3), _tag, _font(11), "#ff8a8a", anchor="mm")
     if demand_near:
         lvl = demand_near[0]
         y = y_of(lvl)
         d.rectangle([pad_l, y - 4, pad_l + plot_w, y + 4], fill="#0e2622")
         d.line([pad_l, y, pad_l + plot_w, y], fill=DEMAND, width=1)
-        d.text((pad_l + 6, y + 4), f"طلب {_fmt(lvl)}", font=_font(11), fill="#7fe3d3")
+        _tag = f"طلب {_fmt(lvl)}"
+        _tw = text_w(d, _tag, _font(11)) + 10
+        d.rectangle([pad_l + 2, y + 3, pad_l + 2 + _tw, y + 14], fill="#0e2622")
+        draw_text(d, (pad_l + 2 + _tw / 2, y + 9), _tag, _font(11), "#7fe3d3", anchor="mm")
 
     # ══ الشموع ═════════════════════════════════════════════════════
     n = len(candles)
@@ -304,13 +378,16 @@ def render_chart(
             ty = max(y, last_y + 18)
             ty = min(ty, price_bot - 8)
             last_y = ty
-            tw = d.textlength(tag, font=_font(13))
-            x0 = pad_l + plot_w - tw - 12
+            # صندوق بعرض النص + هامش، ملتصق بالحافة اليمنى للنطاق
+            tw = text_w(d, tag, _font(13))
+            bw = tw + 14
+            bx1 = pad_l + plot_w - 2
+            bx0_tag = bx1 - bw
             # خط واصل من السعر الحقيقي إلى التسمية إن أُزحفت
             if abs(ty - true_y) > 2:
-                d.line([x0 - 2, true_y, x0 - 2, ty], fill=colour, width=1)
-            d.rectangle([x0, ty - 8, pad_l + plot_w - 2, ty + 8], fill=colour)
-            d.text((x0 + 5, ty), tag, font=_font(13), fill="#04141a", anchor="lm")
+                d.line([bx0_tag - 1, true_y, bx0_tag - 1, ty], fill=colour, width=1)
+            d.rectangle([bx0_tag, ty - 9, bx1, ty + 9], fill=colour)
+            draw_text(d, (bx0_tag + bw / 2, ty), tag, _font(13), "#04141a", anchor="mm")
 
     # ══ آخر سعر: شارة + خط ═════════════════════════════════════════
     y_last = y_of(price) if in_plot(price) else price_bot
@@ -337,8 +414,8 @@ def render_chart(
     atr_val = _atr(candles)
     d.text((pad_l, rsi_head_y), f"RSI(14)  {rsi_val:.1f}", font=_font(15), fill=GOLD)
     d.text((pad_l + 140, rsi_head_y), f"ATR(14)  {atr_val:.2f}$", font=_font(15), fill=DIM)
-    d.text((pad_l + 300, rsi_head_y), f"إغلاق {_fmt(last.c)} · افتتاح {_fmt(last.o)}",
-           font=_font(15), fill=DIM)
+    draw_text(d, (pad_l + 300, rsi_head_y), f"إغلاق {_fmt(last.c)} · افتتاح {_fmt(last.o)}",
+              _font(15), DIM)
 
     d.rectangle([pad_l, rsi_top, pad_l + plot_w, rsi_bot], fill="#0e1620")
     for lvl, colour in ((70, DOWN), (50, GRID), (30, UP)):

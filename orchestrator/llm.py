@@ -229,8 +229,13 @@ class LLMClient:
                         provider.last_error = str(exc)[:160]
                         log.warning("⚠️ %s فشل: %s", provider.label, str(exc)[:140])
                         errors.append(str(exc)[:120])
-                        # 429/402 = حد معدّل: انتقل للمزوّد التالي فوراً
-                        if any(c in str(exc) for c in ("429", "402", "FREE_LIMIT")):
+                        # أخطاء لا يُجدي معها التكرار: انتقل للمزوّد التالي فوراً
+                        # (503/502/504 شائعة جداً في المزوّد المجاني — كانت تُهدر
+                        #  وقتاً في إعادة المحاولة وتُبطئ الدورة كلها)
+                        fast_fail = ("429", "402", "FREE_LIMIT", "503", "502",
+                                     "504", "500", "SERVICE_UNAVAILABLE",
+                                     "overloaded", "timed out", "Timeout")
+                        if any(c in str(exc) for c in fast_fail):
                             break
                         if attempt < retries:
                             await asyncio.sleep(1.5 * (attempt + 1))

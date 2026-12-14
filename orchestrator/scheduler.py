@@ -30,7 +30,9 @@ class HourlyScheduler:
         self._running = False
         self.cycles = 0
         self.failures = 0
+        self.restarts = 0
         self.next_run: float = 0.0
+        self.last_beat = 0.0      # نبضة: تثبت أن الحلقة حيّة (للمراقب)
 
     # ── دورة الحياة ───────────────────────────────────────────────
     async def start(self) -> None:
@@ -39,6 +41,7 @@ class HourlyScheduler:
                 log.info("⏸️ المجدول الساعي معطّل (AUTO_CYCLE=false)")
             return
         self._running = True
+        self.last_beat = time.time()
         self._task = asyncio.create_task(self._loop(), name="hourly-scheduler")
         log.info("⏰ المجدول الساعي بدأ — كل ساعة عند الدقيقة :%02d",
                  self.cfg.cycle_minute)
@@ -69,10 +72,17 @@ class HourlyScheduler:
 
         while self._running:
             try:
+                self.last_beat = time.time()
                 wait = self._seconds_until_next()
                 self.next_run = time.time() + wait
                 log.info("⏳ الدورة القادمة بعد %.0f دقيقة", wait / 60)
-                await asyncio.sleep(wait)
+                # ننام على دفعات دقيقة كي تبقى النبضة حديثة (يراقبها watchdog)
+                remaining = wait
+                while remaining > 0 and self._running:
+                    step = min(60.0, remaining)
+                    await asyncio.sleep(step)
+                    remaining -= step
+                    self.last_beat = time.time()
                 if not self._running:
                     break
                 await self._tick()
@@ -129,7 +139,29 @@ class HourlyScheduler:
             self.failures += 1
             log.error("فشلت دورة الساعة (%d): %s", self.failures, str(exc)[:200])
 
+    def alive(self) -> bool:
+        """هل الحلقة حيّة فعلاً (المهمة لم تمت)؟"""
+        return bool(self._task and not self._task.done())
+
+    async def revive(self) -> bool:
+        """
+        يُنعش المجدول إن ماتت مهمته بصمت (استثناء غير متوقع).
+        هذا ما يمنع «الفريق صامت ساعتين» الذي حدث فعلاً.
+        """
+        if self._running and self.alive():
+            return False
+        log.error("🫀 المجدول ميت — إنعاش تلقائي (المهمة منتهية بلا سبب متوقع)")
+        self._running = True
+        self.restarts += 1
+        self._task = asyncio.create_task(self._loop(), name="hourly-scheduler")
+        self.last_beat = time.time()
+        return True
+
     def status(self) -> dict:
         nxt = time.strftime("%H:%M", time.gmtime(self.next_run)) if self.next_run else "—"
-        return {"running": self._running, "cycles": self.cycles,
-                "failures": self.failures, "next_utc": nxt}
+        beat_age = (round((time.time() - self.last_beat) / 60, 1)
+                    if self.last_beat else None)
+        return {"running": self._running, "alive": self.alive(),
+                "cycles": self.cycles, "failures": self.failures,
+                "restarts": self.restarts, "next_utc": nxt,
+                "beat_age_min": beat_age}

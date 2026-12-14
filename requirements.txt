@@ -7,3 +7,5 @@ pillow>=10.2
 pytest>=8.0
 pytest-asyncio>=0.23
 pynacl>=1.5
+arabic-reshaper>=3.0
+python-bidi>=0.4.2

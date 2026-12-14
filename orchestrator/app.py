@@ -16,9 +16,8 @@ from .env_loader import load_env
 
 load_env(override=False)   # تحميل .env بلا مكتبات خارجية
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .agent_worker import AgentWorker
@@ -28,6 +27,7 @@ from .manager import Manager
 from .poller import LongPoller
 from .live_chart import LiveChart
 from .outcomes import OutcomeWatcher
+from .watchdog import Watchdog
 from .scheduler import HourlyScheduler
 from .roles import AGENTS_BY_KEY, DEBATE_ORDER
 from .store import build_store
@@ -99,6 +99,11 @@ async def lifespan(app: FastAPI):
     manager.outcomes = watcher
     await watcher.start()
 
+    # ── المراقب الذاتي: يُنعش أي مكوّن مات بصمت + يفتح دورة إن طال الصمت ──
+    dog = Watchdog(manager, cfg)
+    manager.watchdog = dog
+    await dog.start()
+
     # ── استقبال التحديثات ────────────────────────────────────────────
     pollers: dict[str, LongPoller] = {}
     if cfg.update_mode == "polling":
@@ -138,6 +143,7 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = scheduler
     app.state.live = live
     app.state.outcomes = watcher
+    app.state.watchdog = dog
 
     # ملخص جاهزية عند الإقلاع
     if cfg.missing_tokens:
@@ -152,6 +158,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("⏹️ إيقاف نظيف…")
+        await dog.stop()
         await watcher.stop()
         await live.stop()
         await scheduler.stop()
@@ -194,7 +201,13 @@ async def health(request: Request) -> dict[str, Any]:
                  if getattr(request.app.state, "live", None) else None,
                  "outcomes": getattr(request.app.state, "outcomes", None).status()
                  if getattr(request.app.state, "outcomes", None) else None,
-                 "trades": request.app.state.manager.tracker.stats()},
+                 "watchdog": getattr(request.app.state, "watchdog", None).status()
+                 if getattr(request.app.state, "watchdog", None) else None,
+                 "trades": request.app.state.manager.tracker.stats(),
+                 "learning": {"weights": mgr.evolver.weights(),
+                              "members": {r: {"trades": m.trades,
+                                              "version": m.version}
+                                          for r, m in mgr.evolver.members.items()}}},
         "agents": mgr.roster(),
     }
 
@@ -206,8 +219,10 @@ async def ready(request: Request) -> JSONResponse:
     problems: list[str] = []
     if st.cfg.missing_tokens:
         problems.append("توكنات ناقصة: " + ",".join(st.cfg.missing_tokens))
-    if type(st.store).__name__ != "RedisStore":
-        problems.append("ليس Redis (حالة مؤقتة)")
+    # غياب Redis ليس عطلاً: الملفات + actions/cache تحفظ التعلّم والصفقات.
+    # نُنبّه فقط إن كان Redis مفروضاً صراحةً (REDIS_REQUIRED=true).
+    if st.cfg.redis_required and type(st.store).__name__ != "RedisStore":
+        problems.append("Redis مفروض لكنه غير متاح")
     if st.cfg.update_mode == "polling" and not any(
             p.status()["running"] for p in st.pollers.values()):
         problems.append("لا مستقصٍ يعمل")
@@ -257,7 +272,6 @@ async def run_cycle(payload: CycleRequest, request: Request,
 async def chart_png(request: Request, tf: str = Query(default="5m"),
                     limit: int = Query(default=110, le=200)) -> Response:
     """صورة الشارت الحي — تُولَّد عند كل طلب، فاللوحة تُظهر آخر سعر دائماً."""
-    from fastapi.responses import Response as _R
     st = request.app.state
     snap = await st.manager.feed.snapshot()
     tf = tf if tf in ("1m", "5m", "15m") else "5m"
@@ -267,7 +281,7 @@ async def chart_png(request: Request, tf: str = Query(default="5m"),
         zones={"supply": snap.swing_highs, "demand": snap.swing_lows,
                "vwap": snap.vwap},
         title_ar="شارت حي", price=snap.price, last_n=limit)
-    return _R(content=png, media_type="image/png",
+    return Response(content=png, media_type="image/png",
               headers={"Cache-Control": "no-store"})
 
 
@@ -303,14 +317,46 @@ async def last_decision(request: Request) -> dict[str, Any]:
     return mgr.history[-1].as_dict()
 
 
+@app.get("/api/results")
+async def results(request: Request, limit: int = Query(default=20, le=200)) -> dict:
+    """سجل نتائج الصفقات + إحصاءات الأداء (مصدرها المتتبّع الحقيقي)."""
+    mgr: Manager = request.app.state.manager
+    closed = [t.as_dict() for t in mgr.tracker.trades if t.status != "OPEN"][-limit:]
+    return {"stats": mgr.tracker.stats(), "trades": closed,
+            "open": [t.as_dict() for t in mgr.tracker.open_trades()]}
+
+
+@app.get("/api/learning")
+async def learning(request: Request) -> dict:
+    """ذاكرة التعلّم: معاملات كل عضو وأوزان المدير ودروسه."""
+    ev = request.app.state.manager.evolver
+    return {
+        "weights": ev.weights(),
+        "members": {
+            r: {"trades": m.trades, "wins": m.wins, "losses": m.losses,
+                "win_rate": round(m.win_rate, 1),
+                "expectancy": round(m.expectancy, 3),
+                "version": m.version, "params": m.params.dict(),
+                "blocked": m.blocked,
+                "lessons": [x.text for x in m.lessons[-5:]],
+                "pending": [x.text for x in m.pending]}
+            for r, m in ev.members.items()
+        },
+    }
+
+
 @app.get("/api/market")
 async def market(request: Request) -> dict[str, Any]:
     """لقطة السوق الحالية + إشارات الاستراتيجيات الخمس (بلا نقاش)."""
     st = request.app.state
     snap = await st.manager.feed.snapshot(force=True)
     from .strategies import evaluate_all, reach_consensus
-    sigs = evaluate_all(snap)
-    cons = reach_consensus(sigs)
+    mgr: Manager = st.manager
+    # نفس ما يستخدمه المدير فعلاً: معاملات كل عضو + أوزانه المتعلَّمة
+    params_map = {r: mgr.evolver.params_for(r) for r in
+                  ("structure", "liquidity", "trend", "momentum", "volatility")}
+    sigs = evaluate_all(snap, params_map)
+    cons = reach_consensus(sigs, weights=mgr.evolver.weights())
     return {
         "symbol": snap.symbol, "price": snap.price, "source": snap.source,
         "bid": snap.bid, "ask": snap.ask, "spread": snap.spread,

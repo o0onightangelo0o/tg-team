@@ -122,6 +122,26 @@
     </div>
   </div>
 
+  <div class="grid" style="margin-bottom:14px">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div class="lbl" style="margin:0">🏁 نتائج الصفقات (R)</div>
+        <span class="pill" id="res-count">0</span>
+      </div>
+      <div id="res-stats" style="font-size:13px;color:var(--dim);margin-bottom:8px">—</div>
+      <div id="res-list" style="font-size:12.5px"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div class="lbl" style="margin:0">🧠 التعلّم الذاتي</div>
+        <span class="pill" id="learn-ver">v1</span>
+      </div>
+      <div id="weights" style="font-size:12.5px;margin-bottom:8px">—</div>
+      <div id="lessons" style="font-size:12px;color:var(--dim)"></div>
+    </div>
+  </div>
+
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
       <div class="lbl">سجل القرارات</div>
@@ -199,6 +219,49 @@ async function loadDecisions(){
   }catch(e){}
 }
 
+async function loadResults(){
+  try{
+    const r = await (await fetch('/api/results?limit=8')).json();
+    const st = r.stats || {};
+    $('res-count').textContent = (st.total||0) + ' مغلقة';
+    $('res-stats').innerHTML = st.total
+      ? `نجاح <b>${st.win_rate}%</b> · مجموع <b>${(st.r_sum>=0?'+':'')}${fmt(st.r_sum)}R</b>`
+        + ` · توقّع <b>${(st.expectancy>=0?'+':'')}${fmt(st.expectancy)}R</b>`
+        + (st.open ? ` · مفتوحة ${st.open}` : '')
+      : 'لا صفقات مغلقة بعد.';
+    $('res-list').innerHTML = (r.trades||[]).slice().reverse().map(t=>{
+      const win = t.status === 'WIN', rp = Number(t.r_multiple||0);
+      const cls = win ? 'buy' : (t.status === 'LOSS' ? 'sell' : '');
+      return `<div class="row">
+        <span>${win?'🟢':(t.status==='LOSS'?'🔴':'⚪')}
+          <span class="${cls}">${t.direction==='BUY'?'شراء':'بيع'}</span>
+          · ${t.timeframe}</span>
+        <b class="mono ${cls}">${rp>=0?'+':''}${rp.toFixed(2)}R</b>
+      </div>`;
+    }).join('') || '<div class="wait">—</div>';
+  }catch(e){}
+}
+
+async function loadLearning(){
+  try{
+    const L = await (await fetch('/api/learning')).json();
+    const w = L.weights || {};
+    $('weights').innerHTML = Object.entries(w).map(([k,v])=>{
+      const col = v>1.02 ? 'buy' : (v<0.98 ? 'sell' : '');
+      return `<span class="chip ${col}" style="margin:2px 3px;display:inline-block">${k} ${v.toFixed(2)}</span>`;
+    }).join('');
+    const mem = L.members || {};
+    const vers = Object.values(mem).map(m=>m.version||1);
+    $('learn-ver').textContent = 'v' + (vers.length ? Math.max(...vers) : 1);
+    const les = [];
+    Object.entries(mem).forEach(([role,m])=>{
+      (m.lessons||[]).slice(-2).forEach(x=>les.push(`• <b>${role}</b>: ${x}`));
+    });
+    $('lessons').innerHTML = les.length ? les.slice(-6).join('<br>')
+      : 'لا دروس بعد — تبدأ بعد ٣ صفقات مغلقة لكل عضو.';
+  }catch(e){}
+}
+
 async function loadHealth(){
   try{
     const h = await (await fetch('/health')).json();
@@ -242,6 +305,9 @@ loadMarket(); loadDecisions(); loadHealth();
 setInterval(loadMarket, 10000);
 setInterval(loadHealth, 15000);
 setInterval(loadDecisions, 30000);
+loadResults(); loadLearning();
+setInterval(loadResults, 20000);
+setInterval(loadLearning, 20000);
 </script>
 </body>
 </html>

@@ -27,8 +27,8 @@ from .llm import LLMClient, manager_comment
 from .market import GoldDataFeed, MarketSnapshot
 from .models import Debate
 from .roles import (
-    AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_AVATAR, MANAGER_EMOJI,
-    MANAGER_NAME, MANAGER_SYSTEM,
+    AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_EMOJI,
+    MANAGER_NAME,
 )
 from .evolve import Evolver
 from .store import Store
@@ -84,6 +84,7 @@ class Manager:
         self.feed = GoldDataFeed()
         self.tracker = TradeTracker()
         self.evolver = Evolver()
+        self.evolver.enabled = bool(getattr(self.cfg, "self_evolve", True))
         # ربط المخزن: التعلّم وسجل الصفقات يبقيان بعد إعادة التشغيل
         self.tracker.store = store
         self.evolver.store = store
@@ -150,8 +151,13 @@ class Manager:
                 await self._post_decision(target, snap, decision, signals, consensus)
                 # ⑦ فتح الصفقة في المتتبّع (لتُغلق بنتيجة وتُعلن)
                 if decision.trade:
-                    decision.hold_min = self._hold_for(consensus)  # type: ignore[attr-defined]
-                    self.tracker.open_trade(decision, snap, consensus.agree)
+                    # قاعدة: صفقة واحدة حيّة لكل فريم — لا تكديس صفقات متعارضة
+                    if self.tracker.has_open(decision.timeframe,
+                                             decision.direction):
+                        log.info("⏸️ صفقة %s ما زالت مفتوحة — لا صفقة جديدة متعارضة",
+                                 decision.timeframe)
+                    else:
+                        self.tracker.open_trade(decision, snap, consensus.agree)
                 # ⑧ تثبيت الصفقة في المجموعة (شارت بمستوياتها + بطاقة القرار)
                 await self._publish_and_pin(target, snap, decision, tf)
                 await self._persist(decision)
@@ -186,12 +192,13 @@ class Manager:
         order = [preferred] + [t for t in ("5m", "15m", "1m") if t != preferred]
         params_map = {r: self.evolver.params_for(r) for r in
                       ("structure", "liquidity", "trend", "momentum", "volatility")}
+        weights = self.evolver.weights()      # أوزان تعلّمها المدير من الدقّة
         results = []
         for tf in order:
             try:
                 snap = base if tf == "5m" else base.with_timeframe(tf)
                 sigs = evaluate_all(snap, params_map)
-                cons = reach_consensus(sigs)
+                cons = reach_consensus(sigs, weights=weights)
                 results.append((tf, snap, sigs, cons))
             except Exception:  # noqa: BLE001
                 continue
@@ -202,7 +209,7 @@ class Manager:
                      best[3].confidence, [(r[0], r[3].trade) for r in results])
             return best[1], best[2], best[3], best[0]
         sigs = evaluate_all(base, params_map)
-        return base, sigs, reach_consensus(sigs), preferred
+        return base, sigs, reach_consensus(sigs, weights=weights), preferred
 
     # ══════════════════════════════════════════════════════════════
     #  ① مقدمة + شارت
@@ -252,6 +259,8 @@ class Manager:
         ctx = snap.as_prompt_context()
         transcript = "أنت أول من يتحدث."
         ordered = [AGENTS_BY_KEY[k] for k in signals]
+        self._spoke = []          # من تكلم فعلاً هذه الدورة
+        self._silent = []         # من صمت (فشل/مهلة)
 
         for agent in ordered:
             sig = signals[agent.key]
@@ -265,11 +274,14 @@ class Manager:
                 )
             except asyncio.TimeoutError:
                 log.warning("[%s] تجاوز مهلة النقاش — يُسجّل امتناعاً", agent.key)
+                self._silent.append(agent.key)
                 continue
             except Exception as exc:  # noqa: BLE001
                 log.exception("[%s] فشل المشاركة: %s", agent.key, str(exc)[:120])
+                self._silent.append(agent.key)
                 continue
             if with_timeout:
+                self._spoke.append(agent.key)
                 o = with_timeout.output
                 transcript += (
                     f"\n\n[{agent.name_ar}] {o.headline}"
@@ -316,6 +328,7 @@ class Manager:
             entry=c.entry, sl=c.sl, tp1=c.tp1, tp2=c.tp2, rr=c.rr,
             confidence=c.confidence, reason=c.reason, votes=c.votes,
             session=snap.session, comment=comment,
+            hold_min=self._hold_for(c),   # المدة المطوّرة لكل صفقة (كانت تُحسب لاحقاً)
         )
 
     async def _persist(self, d: TradeDecision) -> None:
@@ -351,13 +364,24 @@ class Manager:
                 f"(<code>{abs(d.tp1 - d.entry):.2f}$</code>)\n"
                 f"🎯 الهدف الثاني: <b>{d.tp2:,.2f}</b>\n"
                 f"⚖️ العائد/الخطر: <b>{d.rr:.2f}</b>\n"
-                f"⏳ أقصى مدة: <b>{MAX_HOLD_MIN} دقيقة</b> ثم إغلاق يدوي\n"
+                f"⏳ أقصى مدة: <b>{d.hold_min:.0f} دقيقة</b> ثم إغلاق آلي بالسعر\n"
                 f"📊 الثقة: <b>{d.confidence}%</b> · الفريم: {d.timeframe}\n"
             )
         else:
-            body = (
-                "🚫 <b>لا تداول هذه الساعة</b>\n"
-                f"السبب: {d.reason}\n"
+            silent = getattr(self, "_silent", [])
+            spoke = getattr(self, "_spoke", [])
+            if silent and not spoke:
+                body = (
+                    "⚠️ <b>لم يكتمل النقاش هذه الساعة</b>\n"
+                    "كل المحللين تعذّر مشاركتهم (انقطاع النموذج أو مهلة).\n"
+                    "➖➖➖➖➖➖➖➖\n"
+                    "لا أصدر صفقة على تحليل ناقص — وهذا قرار مقصود.\n"
+                    f"السياق الفني: {d.reason[:180]}\n"
+                )
+            else:
+                body = (
+                    "🚫 <b>لا تداول هذه الساعة</b>\n"
+                    f"السبب: {d.reason}\n"
                 "➖➖➖➖➖➖➖➖\n"
                 "عدم الدخول في سوق بلا حافة إحصائية هو قرار مربح، "
                 "وهو الفرق بين حساب يستمر وحساب يُصفَّر.\n"
@@ -408,7 +432,7 @@ class Manager:
                 f"📥 دخول <b>{d.entry:,.2f}</b>\n"
                 f"🛑 وقف <b>{d.sl:,.2f}</b> (<code>{abs(d.entry - d.sl):.2f}$</code>)\n"
                 f"🎯 هدف1 <b>{d.tp1:,.2f}</b> · هدف2 <b>{d.tp2:,.2f}</b>\n"
-                f"⚖️ R:R <b>{d.rr:.2f}</b> · ⏳ أقصى مدة <b>{MAX_HOLD_MIN} دقيقة</b>\n"
+                f"⚖️ R:R <b>{d.rr:.2f}</b> · ⏳ أقصى مدة <b>{d.hold_min:.0f} دقيقة</b>\n"
                 f"🕐 {time.strftime('%H:%M', time.gmtime(d.ts))} UTC · {snap.quote_source}"
             )
             try:
@@ -474,6 +498,26 @@ class Manager:
         except TelegramError as exc:
             log.warning("فشل إرسال رسالة المدير: %s", exc)
 
+    async def live_price(self) -> float:
+        """
+        سعر XAUUSD اللحظي من مزوّدَي سبوت مستقلين (Swissquote / TradingView).
+        يُستخدم لإغلاق الصفقات بدقة، وليس من سلسلة الشموع التي قد تتأخر.
+        """
+        from .market import _swissquote_xau, _tradingview_xau
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=5, headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; GoldDesk/4.0)"}) as c:
+                sq = await _swissquote_xau(c)
+                if sq:
+                    return float((sq[0] + sq[1]) / 2)
+                tv = await _tradingview_xau(c)
+                if tv and tv.get("close"):
+                    return float(tv["close"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر جلب السعر اللحظي (%s)", str(exc)[:80])
+        return 0.0
+
     # ══════════════════════════════════════════════════════════════
     #  أوامر
     # ══════════════════════════════════════════════════════════════
@@ -505,12 +549,78 @@ class Manager:
             f"آخر دورة: {time.strftime('%H:%M', time.gmtime(self.stats['last_round']))} UTC"
         )
 
+    async def status_card(self) -> str:
+        """
+        بطاقة واحدة تُظهر حال المكتب كاملاً: هل يعمل؟ ماذا فعل؟ ماذا تعلّم؟
+        (كانت الحالة موزّعة على أربعة أوامر — ومستخدم لا يعرف أين ينظر يفقد الثقة)
+        """
+        tr = self.tracker.stats()
+        st = self.stats
+        sched = getattr(self, "_scheduler", None)
+        dog = getattr(self, "watchdog", None)
+        out = getattr(self, "outcomes", None)
+
+        health = "🟢 يعمل" if (sched and sched.alive()) else "🔴 متوقف"
+        rows = [
+            "🏛️ <b>حالة مكتب الذهب</b>",
+            "➖➖➖➖➖➖➖➖",
+            f"⚙️ <b>التشغيل:</b> {health}",
+        ]
+        if sched:
+            sc = sched.status()
+            age = self.stats.get("last_round") or 0
+            age_txt = f"قبل {(time.time() - age) / 60:.0f} دقيقة" if age else "لا دورة بعد"
+            rows.append(f"   آخر دورة {age_txt} · القادمة {sc.get('next_utc', '—')} UTC")
+        if dog:
+            ds = dog.status()
+            rows.append(f"🫀 المراقب: {ds['checks']} فحصاً · "
+                        f"تدخّلات {sum(ds['revived'].values())}")
+        if out:
+            os_ = out.status()
+            rows.append(f"🎯 مراقب النتائج: {os_['closed']} صفقة أُعلنت · "
+                        f"فحص كل {os_['interval']}ث")
+
+        rows += ["➖➖➖➖➖➖➖➖", "📊 <b>الأداء:</b>"]
+        rows.append(f"   دورات {st['rounds']} · صفقات {st['trades']} · "
+                    f"امتناع {st['no_trades']} · فشل {st['failed']}")
+        if tr["total"] or tr["open"]:
+            rows.append(f"🏁 مغلقة {tr['total']} · نجاح {tr['win_rate']}% · "
+                        f"مجموع {tr['r_sum']:+.2f}R · توقّع {tr['expectancy']:+.2f}R"
+                        + (f" · مفتوحة {tr['open']}" if tr["open"] else ""))
+        else:
+            rows.append("🏁 لا صفقات مغلقة بعد")
+
+        rows += ["➖➖➖➖➖➖➖➖", "🧠 <b>التعلّم:</b>"]
+        members = [(r, m) for r, m in self.evolver.members.items() if m.trades > 0]
+        if members:
+            for r, m in members:
+                rows.append(f"   {r}: {m.trades} صفقة · نجاح {m.win_rate:.0f}% · "
+                            f"إصدار v{m.version}")
+        else:
+            rows.append("   لا دروس بعد (تبدأ بعد ٣ صفقات لكل عضو)")
+        rows.append(f"⚖️ الأوزان: {self.evolver.weights_line()}")
+
+        rows += ["➖➖➖➖➖➖➖➖",
+                 "💡 <code>/results</code> السجل · <code>/learn</code> الدروس · "
+                 "<code>/verify</code> الفحص"]
+        return "\n".join(rows)
+
     async def self_check(self, chat_id: str | None = None) -> str:
         rows = ["🔍 <b>فحص جاهزية مكتب الذهب</b>", "➖➖➖➖➖➖➖➖"]
         missing = self.cfg.missing_tokens
         rows.append(("✅" if not missing else "❌") + " التوكنات: "
                     + ("الستة مضبوطة" if not missing else f"ناقص: {', '.join(missing)}"))
-        rows.append(f"🧠 النموذج: {self.cfg.llm_provider_label}")
+        _llm_msg = f"🧠 النموذج: {self.cfg.llm_provider_label}"
+        try:
+            _st = self.llm.status()
+            _n = len(_st.get("providers", []))
+            if _n <= 1:
+                _llm_msg += "\n⚠️ مزوّد واحد فقط — عند انقطاعه يعمل الفريق "\
+                            "بالإشارة الحتمية (بلا شرح نصي). أضف GROQ_API_KEY "\
+                            "أو GEMINI_API_KEY لتحسين الاستمرارية."
+        except Exception:  # noqa: BLE001
+            pass
+        rows.append(_llm_msg)
 
         # بيانات السوق — الفحص الأهم
         try:
@@ -548,6 +658,15 @@ class Manager:
             rows.append(("✅" if st["running"] else "❌")
                         + f" المجدول: {'يعمل' if st['running'] else 'متوقف'}"
                         + f" · القادم {st.get('next_utc', '—')} UTC")
+        dog = getattr(self, "watchdog", None)
+        if dog is not None:
+            st = dog.status()
+            rows.append(f"🫀 المراقب الذاتي: {st['checks']} فحصاً · "
+                        f"تدخّلات: س {st['revived']['scheduler']} · "
+                        f"ن {st['revived']['outcomes']} · "
+                        f"ش {st['revived']['live']} · "
+                        f"د {st['revived']['cycle']}")
+        rows.append(f"⚖️ أوزان المحللين: {self.evolver.weights_line()}")
         lv = getattr(self, "live", None)
         if lv is not None:
             st = lv.status()

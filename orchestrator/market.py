@@ -22,10 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any
 
 import httpx
 

@@ -7,10 +7,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
-import socket
 import uuid
 from typing import Any
 
@@ -129,6 +127,8 @@ class TelegramBot:
         raise TelegramError(f"{method} فشل بعد {retries + 1} محاولات: {last}")
 
     # ── إرسال رسالة ───────────────────────────────────────────────
+    last_chunks: list = []
+
     async def send_message(
         self,
         chat_id: str | int,
@@ -138,7 +138,10 @@ class TelegramBot:
         thread_id: int | None = None,
         disable_preview: bool = True,
         buttons: list[list[dict]] | None = None,
-    ) -> list[dict]:
+    ) -> dict:
+        """يعيد رسالة **الأولى** كقاموس {message_id, ...}.
+        كان يعيد قائمة، فانفجر كل من ينادي .get على النتيجة (رسائل المحللين
+        لم تُرسل ثمناً لذلك). القائمة تبقى متاحة في self.last_chunks."""
         results: list[dict] = []
         for chunk in chunk_text(sanitize_html(text)):
             payload: dict[str, Any] = {
@@ -163,7 +166,8 @@ class TelegramBot:
                 log.warning("HTML مرفوض (%s) — إرسال كنص عادي", exc)
                 payload.pop("parse_mode", None)
                 results.append(await self._call("sendMessage", payload))
-        return results
+        self.last_chunks = results          # كل الأجزاء (للشفافية)
+        return results[0] if results else {}
 
     # ── إرسال صورة (الشارت) ───────────────────────────────────────
     async def send_photo(self, chat_id: str | int, png: bytes,

@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from .chart import Candle, _atr, _ema, _rsi, _swing_levels
+from .chart import Candle, _atr, _rsi, _swing_levels
 from .market import MarketSnapshot
 
 BUY, SELL, WAIT = "BUY", "SELL", "WAIT"
@@ -355,8 +355,8 @@ def momentum_signal(snap: MarketSnapshot, params=None) -> Signal:
         return _wait(sig, ["سلسلة RSI قصيرة جداً"])
 
     r, r_prev = rsis[-1], rsis[-2]
-    atr = max(snap.atr_5m, 0.1)
-    price = c5[-1].c
+    max(snap.atr_5m, 0.1)
+    c5[-1].c
 
     # دايفرجنس بسيط: آخر قاعين سعريين مقابل RSI عند نفس المواضع
     lows_idx: list[int] = []
@@ -560,7 +560,8 @@ class Consensus:
 
 def reach_consensus(signals: dict[str, Signal],
                     veto_roles: tuple[str, ...] = ("volatility",),
-                    min_bias: int = 3) -> Consensus:
+                    min_bias: int = 3,
+                    weights: dict[str, float] | None = None) -> Consensus:
     """
     قاعدة الإجماع الاحترافية (تريغر + توافق + فيتو):
 
@@ -571,7 +572,12 @@ def reach_consensus(signals: dict[str, Signal],
       ⑤ المستويات: من أفضل صفقة مكتملة (أضيق وقف وأفضل R:R).
 
     الامتناع بلا معارضة مسموح ومُسجّل — لكن لا صفقة مع خصم صريح أو بلا توافق.
+
+    `weights`: أوزان يتعلّمها المدير من دقّة كل محلل (1.0 = محايد). الصوت المُثبت
+    أثقل من الصوت المُخمّن. المطلوب أن يبقى التوافق 3 أصوات بحدّه الأدنى، لكنه
+    يُقاس بالوزن لا بالعدد فقط — فلا يستطيع صوت ضعيف واحد حجب إجماع راسخ.
     """
+    w = weights or {}
     votes = {k: s.direction for k, s in signals.items()}
     buys = [k for k, v in votes.items() if v == BUY]
     sells = [k for k, v in votes.items() if v == SELL]
@@ -609,23 +615,26 @@ def reach_consensus(signals: dict[str, Signal],
         return no_trade("الإشارة موجودة لكن أركان الصفقة غير مكتملة "
                         "(وقف/هدف/نسبة عائد-خطر غير مقبولة).")
 
-    # ④ التوافق: الانحياز مع الاتجاه
+    # ④ التوافق: الانحياز مع الاتجاه — عدّاً ووزناً
     biased = [k for k, s in signals.items()
               if (s.bias == direction or s.direction == direction)]
-    if len(biased) < min_bias:
+    weight_sum = sum(w.get(k, 1.0) for k in biased)
+    if len(biased) < min_bias or weight_sum < min_bias * 0.85:
         return no_trade(
             f"التوافق غير كافٍ: {len(biased)}/5 محللاً فقط يميل مع "
             f"{'الشراء' if direction == BUY else 'البيع'} "
-            f"(المطلوب {min_bias}). لا صفقة على توافق هشّ.",
+            f"(المطلوب {min_bias} · الوزن {weight_sum:.2f}). لا صفقة على توافق هشّ.",
             agree=biased, oppose=[])
 
     best = min(trades, key=lambda s: abs(s.entry - s.sl))
     conf = int(sum(s.confidence for s in trades) / len(trades))
     conf += 6 if len(biased) == 5 else 3 if len(biased) >= 4 else 0
+    conf += int(max(-4, min(4, (weight_sum - len(biased)) * 8)))   # مكافأة الوزن
     agree = sorted(set(biased) | set(buys if direction == BUY else sells))
     reason = (f"توافق {len(agree)}/5 محللاً على "
               f"{'الشراء' if direction == BUY else 'البيع'} "
-              f"({len(trades)} بتريغر مكتمل · {len(waits)} بلا تريغر لكن غير معارض)")
+              f"({len(trades)} بتريغر مكتمل · {len(waits)} بلا تريغر لكن غير معارض"
+              + (f" · الوزن {weight_sum:.2f}" if weights else "") + ")")
     return Consensus(direction, True, votes, agree, [], waits,
                      min(95, conf), best.entry, best.sl, best.tp1, best.tp2,
                      best.rr, reason)

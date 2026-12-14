@@ -14,7 +14,7 @@ import pytest
 
 from orchestrator.chart import Candle
 from orchestrator.evolve import BOUNDS, DEFAULTS, MAX_STEP, Evolver, Params
-from orchestrator.tracker import TradeRecord, TradeTracker
+from orchestrator.tracker import TradeTracker
 
 
 # ══════════════════════════════════════════════════════════════════

@@ -260,8 +260,12 @@ class LiveChart:
         self.timeframe = tf
         return await self.tick(force=True)
 
+    def alive(self) -> bool:
+        return bool(self._running and self._task and not self._task.done())
+
     def status(self) -> dict:
         return {"enabled": self.enabled, "running": self._running,
+                "alive": self.alive(),
                 "message_id": self.message_id, "interval": self.interval,
                 "updates": self.updates, "failures": self.failures,
                 "timeframe": self.timeframe, "paused": self.paused,

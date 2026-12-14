@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import math
 import random
 import time
 
@@ -14,7 +13,7 @@ import pytest
 from orchestrator.chart import Candle, _atr, _ema, _rsi, _swing_levels, render_chart
 from orchestrator.market import GoldDataFeed, MarketSnapshot, _session_name
 from orchestrator.models import AgentOutput, Stance
-from orchestrator.roles import AGENTS, AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_NAME
+from orchestrator.roles import AGENTS, DEBATE_ORDER, MANAGER_NAME
 from orchestrator.strategies import (
     BUY, SELL, WAIT, MIN_RR, reach_consensus, evaluate_all,
     structure_signal, trend_signal, momentum_signal,

@@ -117,6 +117,7 @@ class MemberState:
     version: int = 1
     last_learn: float = 0.0
     blocked: list = field(default_factory=list)   # اتجاهات فشلت (لا تُعاد)
+    weights: dict = field(default_factory=dict)   # تعلّم المدير: وزن كل محلل
     history: list[dict] = field(default_factory=list)   # سجل التعديلات
 
     # ── مقاييس ────────────────────────────────────────────────────
@@ -145,25 +146,17 @@ class Evolver:
         self.path = path or (STATE_DIR / "evolution.json")
         self.members: dict[str, MemberState] = {}
         self.store = None            # إن وُجد: الحالة تُحفظ هناك فتبقى بعد إعادة التشغيل
+        self.enabled = True          # SELF_EVOLVE=false يوقف التعديل الذاتي
         self.load()
 
     # ── الحفظ والتحميل ────────────────────────────────────────────
     def load(self) -> None:
+        """يقرأ الحالة من القرص — بمسار واحد مشترك مع load_payload
+        (كان هناك نسختان: إحداهما تُسقط الأوزان، فتُفقد عند إعادة التشغيل)."""
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text())
-            for role, m in data.items():
-                st = MemberState(role=role,
-                                 params=Params.from_dict(m.get("params")))
-                for k in ("trades", "wins", "losses", "breakeven", "r_sum",
-                          "version", "last_learn"):
-                    setattr(st, k, m.get(k, getattr(st, k)))
-                st.lessons = [Lesson(**x) for x in m.get("lessons", [])]
-                st.pending = [Lesson(**x) for x in m.get("pending", [])]
-                st.blocked = list(m.get("blocked", []))
-                st.history = m.get("history", [])
-                self.members[role] = st
+            self.load_payload(json.loads(self.path.read_text()))
             log.info("🧠 حُمّلت ذاكرة التعلّم: %s", ", ".join(self.members))
         except Exception as exc:  # noqa: BLE001
             log.warning("تعذّر تحميل ذاكرة التعلّم (%s) — بداية جديدة", str(exc)[:90])
@@ -203,6 +196,7 @@ class Evolver:
                 "losses": m.losses, "breakeven": m.breakeven, "r_sum": round(m.r_sum, 3),
                 "version": m.version, "last_learn": m.last_learn,
                 "blocked": m.blocked,
+                "weights": m.weights,
                 "lessons": [asdict(x) for x in m.lessons[-20:]],
                 "pending": [asdict(x) for x in m.pending[-5:]],
                 "history": m.history[-40:],
@@ -223,6 +217,7 @@ class Evolver:
             st.lessons = [Lesson(**x) for x in m.get("lessons", [])]
             st.pending = [Lesson(**x) for x in m.get("pending", [])]
             st.blocked = list(m.get("blocked", []))
+            st.weights = dict(m.get("weights", {}))
             st.history = m.get("history", [])
             self.members[role] = st
 
@@ -277,8 +272,8 @@ class Evolver:
                     learned.append(f"↩️ تراجُع: أعدتُ «{lesson.text}» إلى قيمته السابقة.")
                 m.pending.remove(lesson)
 
-        # ② استنتاج جديد بعد توفر بيانات كافية
-        if m.trades >= MIN_TRADES_TO_LEARN and not m.pending:
+        # ② استنتاج جديد بعد توفر بيانات كافية (ويُحترم مفتاح SELF_EVOLVE)
+        if self.enabled and m.trades >= MIN_TRADES_TO_LEARN and not m.pending:
             new_lesson = self._infer(m, entry_ctx or {})
             if new_lesson:
                 # الدرس يُحفظ فوراً في الذاكرة (حتى لو أُلغي لاحقاً بعد القياس)
@@ -369,6 +364,40 @@ class Evolver:
                 return lesson
 
         return None
+
+    # ══════════════════════════════════════════════════════════════
+    #  تعلّم المدير من دقّة المحللين (وزن الإجماع)
+    # ══════════════════════════════════════════════════════════════
+    WEIGHT_RANGE = (0.70, 1.30)
+
+    def record_vote(self, role: str, outcome: str) -> None:
+        """
+        يسجّل هل كان تصويت المحلل صحيحاً، ويعدّل وزنه في الإجماع.
+        الوزن يتحرك ±0.04 لكل نتيجة ناجحة/فاشلة — فتصبح الأصوات المُثبتة
+        أثقل من الأصوات المُخمّنة، بلا طرد أحد من الفريق.
+        """
+        if role == "manager" or not self.enabled:
+            return
+        mgr = self.member("manager")
+        w = float(mgr.weights.get(role, 1.0))
+        if outcome == "RIGHT":
+            w += 0.04
+        elif outcome == "WRONG":
+            w -= 0.05
+        lo, hi = self.WEIGHT_RANGE
+        mgr.weights[role] = round(max(lo, min(hi, w)), 3)
+        self.save()
+
+    def weights(self) -> dict:
+        """أوزان الإجماع الحالية (1.0 = محايد)."""
+        stored = self.member("manager").weights
+        return {r: round(float(stored.get(r, 1.0)), 3)
+                for r in ("structure", "liquidity", "trend", "momentum",
+                          "volatility")}
+
+    def weights_line(self) -> str:
+        ws = self.weights()
+        return " · ".join(f"{r} {w:.2f}" for r, w in ws.items())
 
     # ══════════════════════════════════════════════════════════════
     #  تقارير

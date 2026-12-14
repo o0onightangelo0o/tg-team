@@ -21,7 +21,6 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
-from .config import settings
 from .manager import Manager
 from .roles import AGENTS_BY_KEY, DEBATE_ORDER, MANAGER_NAME
 
@@ -36,6 +35,7 @@ HELP_TEXT = (
     "• <code>/run</code> — دورة تحليل كاملة الآن\n"
     "• <code>/chart</code> — شارت اللحظة فقط\n"
     "• <code>/price</code> — السعر والمؤشرات الأساسية\n"
+    "• <code>/status</code> — حالة المكتب كاملة (تشغيل · أداء · تعلّم)\n"
     "• <code>/results</code> — سجل نتائج الصفقات (R · نجاح · توقّع)\n"
     "• <code>/learn</code> — ما تعلّمه كل عضو بنفسه\n"
     "• <code>/params</code> — معاملات الأعضاء المطوّرة ذاتياً\n"
@@ -225,6 +225,10 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
                          for a in DEBATE_ORDER)
         await manager.help_bot.send_message(
             chat_id, f"👥 <b>فريق محللي الذهب</b>\n➖➖➖➖➖➖➖➖\n{rows}")
+        return
+
+    if cmd in ("status", "حالة"):
+        await manager.help_bot.send_message(chat_id, await manager.status_card())
         return
 
     if cmd == "verify":

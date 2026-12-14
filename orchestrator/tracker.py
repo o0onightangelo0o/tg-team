@@ -129,6 +129,21 @@ class TradeTracker:
                  rec.direction, rec.timeframe, rec.entry, rec.sl)
         return rec
 
+    def has_open(self, timeframe: str = "", direction: str = "") -> bool:
+        """هل توجد صفقة حيّة (بالفريم والاتجاه إن حُدّدا)؟ يمنع تكديس الصفقات."""
+        for t in self.trades:
+            if t.status != "OPEN":
+                continue
+            if timeframe and t.timeframe != timeframe:
+                continue
+            if direction and t.direction != direction:
+                continue
+            return True
+        return False
+
+    def open_trades(self) -> list[TradeRecord]:
+        return [t for t in self.trades if t.status == "OPEN"]
+
     # ── الفحص ────────────────────────────────────────────────────
     def scan(self, candles_1m: list[Candle], now: float | None = None,
              live_price: float = 0.0) -> list[TradeRecord]:

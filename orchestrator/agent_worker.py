@@ -202,7 +202,7 @@ class AgentWorker:
         - امتناع : ما عدا ذلك (محايد/بيانات غير كافية)
         """
         stance = c.output.stance_enum
-        conf = c.output.confidence
+        _conf = c.output.confidence
         direction = (c.output.direction or "WAIT").upper()
         if direction in ("BUY", "SELL"):
             choice, reason = "yes", c.output.recommendation or c.output.headline

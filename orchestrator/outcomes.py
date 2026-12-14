@@ -75,7 +75,15 @@ class OutcomeWatcher:
             return 0
 
         snap = await self.manager.feed.snapshot(force=True)
-        closed = tr.scan(snap.candles_1m, live_price=snap.price)
+        live = snap.price
+        # سعر اللحظة من مصدر مستقل: لا نعتمد على سلسلة قد تكون معلّقة
+        try:
+            px = await self.manager.live_price()
+            if px and px > 0:
+                live = px
+        except Exception:  # noqa: BLE001
+            pass
+        closed = tr.scan(snap.candles_1m, live_price=live)
         self.last_scan = time.time()
         if not closed:
             return 0
@@ -92,19 +100,38 @@ class OutcomeWatcher:
                         {"session": rec.session, "timeframe": rec.timeframe})
                 except Exception as exc:  # noqa: BLE001
                     log.warning("تعذّر تعلّم %s: %s", role, str(exc)[:90])
-            # ② المدير يتعلّم أيضاً من الأداء الكلي
+            # ② المدير يتعلّم من الأداء الكلي
             try:
                 self.manager.evolver.record_outcome(
                     "manager", rec.status, rec.r_multiple,
                     {"session": rec.session, "timeframe": rec.timeframe})
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر تعلّم المدير: %s", str(exc)[:90])
+
+            # ③ المدير يتعلّم **دقّة كل محلل**: من كان مع الصفقة الرابحة؟
+            #    هذا هو جوهر تعلّم المدير — تعديل وزن الأصوات لا جمع رقمه فقط.
+            try:
+                self._learn_accuracy(rec)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("تعذّر تحديث أوزان المحللين: %s", str(exc)[:90])
 
             # ③ أعلن النتيجة في المجموعة
             if chat and self.tg and self.cfg.broadcast_to_group:
                 await self._announce(chat, rec, lessons)
 
         return len(closed)
+
+    def _learn_accuracy(self, rec) -> None:
+        """
+        كل عضو صوّت مع الاتجاه: أصابت الصفقة ⇒ RIGHT، خسرت ⇒ WRONG.
+        من امتنع لا يُحاسب. الأوزان تُحدَّث تدريجياً (0.70–1.30).
+        """
+        want = "BUY" if rec.direction == "BUY" else "SELL"
+        for role, vote in (rec.votes or {}).items():
+            if vote == want:
+                self.manager.evolver.record_vote(role, "RIGHT" if rec.status == "WIN" else "WRONG")
+            elif vote in ("BUY", "SELL"):
+                self.manager.evolver.record_vote(role, "WRONG" if rec.status == "WIN" else "RIGHT")
 
     # ══════════════════════════════════════════════════════════════
     async def _announce(self, chat: str, rec, lessons: list[str]) -> None:
@@ -151,8 +178,11 @@ class OutcomeWatcher:
         except Exception:  # noqa: BLE001
             pass
 
+    def alive(self) -> bool:
+        return bool(self._running and self._task and not self._task.done())
+
     def status(self) -> dict:
-        return {"running": self._running, "closed": self.closed,
+        return {"running": self._running, "alive": self.alive(), "closed": self.closed,
                 "failures": self.failures, "interval": self.interval,
                 "last_scan": (time.strftime("%H:%M:%S", time.gmtime(self.last_scan))
                               if self.last_scan else "—")}
