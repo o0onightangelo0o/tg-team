@@ -26,6 +26,19 @@ class TelegramError(RuntimeError):
     pass
 
 
+def sanitize_html(text: str) -> str:
+    """
+    يمنع رفض تيليجرام للوسوم: يزيل الوسوم الفارغة <> و</>، ويحوّل & المفردة
+    إلى &amp; (بدون إفساد &amp; الموجودة أصلاً).
+    """
+    import re as _re
+    text = _re.sub(r"<\s*>", "", text)
+    text = _re.sub(r"<\s*/\s*>", "", text)
+    # & غير متبوعة بكيان صحيح → &amp;
+    text = _re.sub(r"&(?!(?:amp|lt|gt|quot|#\d+|#x[0-9A-Fa-f]+);)", "&amp;", text)
+    return text
+
+
 def chunk_text(text: str, size: int = MAX_LEN) -> list[str]:
     """تقسيم الرسائل الطويلة عند حدود الأسطر (بدون كسر وسوم HTML)."""
     if len(text) <= size:
@@ -127,7 +140,7 @@ class TelegramBot:
         buttons: list[list[dict]] | None = None,
     ) -> list[dict]:
         results: list[dict] = []
-        for chunk in chunk_text(text):
+        for chunk in chunk_text(sanitize_html(text)):
             payload: dict[str, Any] = {
                 "chat_id": chat_id,
                 "text": chunk,
@@ -156,6 +169,7 @@ class TelegramBot:
     async def send_photo(self, chat_id: str | int, png: bytes,
                          caption: str = "", *, filename: str = "chart.png",
                          buttons: list[list[dict]] | None = None) -> dict:
+        caption = sanitize_html(caption)
         payload: dict[str, Any] = {"chat_id": chat_id, "caption": caption[:1024],
                                    "parse_mode": "HTML"}
         if buttons:

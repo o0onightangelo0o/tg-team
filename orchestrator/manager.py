@@ -152,6 +152,8 @@ class Manager:
 
             except Exception as exc:  # noqa: BLE001
                 self.stats["failed"] += 1
+                self.stats["consecutive_failures"] = self.stats.get(
+                    "consecutive_failures", 0) + 1
                 log.exception("فشل دورة التحليل: %s", exc)
                 await self._safe_send(
                     target,
@@ -508,6 +510,25 @@ class Manager:
         rows.append(f"{'✅' if running == 5 else '⚠️'} المحللون العاملون: {running}/5")
         rows.append(f"📊 دورات: {self.stats['rounds']} · صفقات: {self.stats['trades']} "
                     f"· امتناع: {self.stats['no_trades']} · فشل: {self.stats['failed']}")
+        # آخر دورة: متى؟ (أهم سطر لتشخيص «الفريق متوقف»)
+        last = self.stats.get("last_round") or 0
+        if last:
+            age_min = (time.time() - last) / 60
+            rows.append(("✅" if age_min < 75 else "⚠️")
+                        + f" آخر دورة قبل {age_min:.0f} دقيقة")
+        else:
+            rows.append("⚠️ لم تُنفّذ أي دورة بعد")
+        sched = getattr(self, "_scheduler", None)
+        if sched is not None:
+            st = sched.status()
+            rows.append(("✅" if st["running"] else "❌")
+                        + f" المجدول: {'يعمل' if st['running'] else 'متوقف'}"
+                        + f" · القادم {st.get('next_utc', '—')} UTC")
+        lv = getattr(self, "live", None)
+        if lv is not None:
+            st = lv.status()
+            rows.append(f"📈 الشارت الحي: {st['updates']} تحديثاً"
+                        f"{' (معلّق — السوق مغلق)' if st['paused'] else ''}")
         return "\n".join(rows)
 
     def roster(self) -> list[dict[str, Any]]:

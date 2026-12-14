@@ -15,6 +15,8 @@ name: gold-desk-24-7
 on:
   schedule:
     - cron: "5 */6 * * *"      # احتياط: كل 6 ساعات
+    - cron: "0 * * * *"        # نبضة كل ساعة: حالتان — جدولة جديدة أو استئناف
+
   workflow_dispatch: {}
 
 permissions:
@@ -22,7 +24,7 @@ permissions:
 
 concurrency:
   group: gold-desk-24-7         # نسخة واحدة فقط — يمنع تعارض getUpdates
-  cancel-in-progress: false
+  cancel-in-progress: false     # نبضة الساعة تُلغي نفسها إن كانت نسخة تعمل
 
 jobs:
   run-desk:

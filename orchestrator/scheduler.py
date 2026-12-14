@@ -19,7 +19,7 @@ from .manager import Manager
 
 log = logging.getLogger("scheduler")
 
-MIN_GAP = 50 * 60      # أقل فاصل بين دورتين (ثانية)
+MIN_GAP = 20 * 60      # أقل فاصل بين دورتين (كان 50د → كان يُسقط دورات كاملة)
 
 
 class HourlyScheduler:
@@ -57,6 +57,16 @@ class HourlyScheduler:
     async def _loop(self) -> None:
         # مهلة إقلاع: ننتظر 90 ثانية حتى يستقر البوت والمجموعة
         await asyncio.sleep(90)
+        # استئناف فوري: إذا كان الفريق متوقفاً >75 دقيقة، شغّل دورة الآن
+        try:
+            age = await self._last_cycle_age()
+            if age > 75 * 60:
+                log.warning("⏱️ آخر دورة كانت قبل %.0f دقيقة — تشغيل فوري للاستئناف",
+                            age / 60)
+                await self._tick()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر فحص حالة الاستئناف: %s", str(exc)[:90])
+
         while self._running:
             try:
                 wait = self._seconds_until_next()
@@ -86,6 +96,19 @@ class HourlyScheduler:
             wait = max(wait, MIN_GAP - (time.time() - last))
         return wait
 
+    async def _last_cycle_age(self) -> float:
+        """عمر آخر دورة بالثواني — من الذاكرة أو من ملف الحالة (بعد إعادة تشغيل)."""
+        last = self.manager.stats.get("last_round", 0) or 0
+        try:
+            import json, pathlib
+            f = pathlib.Path("state/last_cycle.json")
+            if f.exists():
+                disk = float(json.loads(f.read_text()).get("ts", 0) or 0)
+                last = max(last, disk)
+        except Exception:  # noqa: BLE001
+            pass
+        return time.time() - last if last else 1e9
+
     async def _tick(self) -> None:
         chat = await self.manager.resolve_chat_id()
         if not chat:
@@ -95,6 +118,13 @@ class HourlyScheduler:
         try:
             await self.manager.run_cycle(chat, trigger="schedule")
             self.cycles += 1
+            try:
+                import json, pathlib
+                pathlib.Path("state").mkdir(exist_ok=True)
+                pathlib.Path("state/last_cycle.json").write_text(
+                    json.dumps({"ts": time.time(), "trigger": "schedule"}))
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:  # noqa: BLE001
             self.failures += 1
             log.error("فشلت دورة الساعة (%d): %s", self.failures, str(exc)[:200])

@@ -36,6 +36,7 @@ HELP_TEXT = (
     "• <code>/run</code> — دورة تحليل كاملة الآن\n"
     "• <code>/chart</code> — شارت اللحظة فقط\n"
     "• <code>/price</code> — السعر والمؤشرات الأساسية\n"
+    "• <code>/fix</code> — فحص وإصلاح فوري + دورة استئناف\n"
     "• <code>/last</code> — آخر قرار\n"
     "• <code>/perf</code> — أداء المكتب\n"
     "• <code>/agents</code> — المحللون واستراتيجياتهم\n"
@@ -278,6 +279,28 @@ async def handle_update(manager: Manager, bot_key: str, update: dict) -> None:
             log.info("دورة يدوية من %s: %s", sender_name, decision.direction)
         except Exception as exc:  # noqa: BLE001
             log.exception("فشل الدورة اليدوية: %s", exc)
+        return
+
+    if cmd in ("fix", "resume", "استئناف"):
+        await manager.help_bot.send_message(
+            chat_id,
+            "🛠️ <b>فحص وإصلاح تلقائي</b>\n"
+            "سأفحص: بيانات السوق · المجموعة · صلاحية التثبيت · المجدول\n"
+            "ثم أُشغّل دورة تحليل كاملة الآن إن كان الفريق متوقفاً.")
+        report = await manager.self_check(chat_id)
+        await manager.help_bot.send_message(chat_id, report)
+        try:
+            d = await manager.run_cycle(chat_id, trigger="resume")
+            await manager.help_bot.send_message(
+                chat_id,
+                "✅ اكتملت الدورة الاستئنافية.\n"
+                + (f"📌 ثُبّتت صفقة: {'شراء' if d.direction == 'BUY' else 'بيع'} "
+                   f"دخول {d.entry:,.2f}" if d.trade
+                   else "🚫 لا اتفاق هذه الدورة — لا تثبيت (كما يجب)."))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("فشل الاستئناف: %s", exc)
+            await manager.help_bot.send_message(
+                chat_id, f"⚠️ تعذّر إكمال الدورة: <code>{str(exc)[:200]}</code>")
         return
 
     if cmd == "last":

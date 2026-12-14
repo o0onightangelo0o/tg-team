@@ -77,6 +77,7 @@ async def lifespan(app: FastAPI):
 
     # ── المجدول الساعي: دورة تحليل سكالب كل ساعة (قلب التشغيل 24/7) ──
     scheduler = HourlyScheduler(manager, cfg)
+    manager._scheduler = scheduler       # للعرض في /verify
     await scheduler.start()
 
     # ── الشارت الحي: رسالة واحدة تتحدّث في مكانها كل دقيقة ──────────
