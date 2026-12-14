@@ -236,3 +236,154 @@ def test_chart_renders_with_and_without_raqm():
             assert png[:4] == b"\x89PNG" and len(png) > 10_000
     finally:
         C._RAQM = raqm
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ⑦ العطل الأخطر: «ربح وهمي» لصفقة لم تقترب من هدفها
+#     السبب: المستويات تُحسب قبل نقاش يستغرق ٥.٥ دقيقة ⇒ «دخول» قديم،
+#     فإذا تحرّك السعر فوق الهدف أثناء النقاش أُعلن Victory فوراً.
+# ══════════════════════════════════════════════════════════════════
+class _Dec2:
+    def __init__(self, entry, sl, tp1, ts=None, direction="BUY"):
+        self.id = "d"
+        self.ts = ts if ts is not None else time.time()
+        self.timeframe = "5m"
+        self.direction = direction
+        self.entry, self.sl, self.tp1, self.tp2 = entry, sl, tp1, tp1
+        self.rr = 1.5
+        self.confidence = 80
+        self.session = "London"
+        self.source = "t"
+        self.votes = {}
+        self.hold_min = 30
+
+
+def test_open_refuses_trade_whose_target_already_hit(tmp_path):
+    """الحارس الثالث: لا تُفتح صفقة هدفها خلف السعر الحقيقي."""
+    tr = TradeTracker(tmp_path / "t.json")
+    # نُشر على 3670 وهدفه 3673، والسعر الحقيقي عند الفتح 3676 (تجاوز الهدف)
+    rec = tr.open_trade(_Dec2(3670, 3667, 3673), _Snap(), ["trend"], live_price=3676)
+    assert rec is None, "يجب رفض الصفقة — الفرصة ذهبت"
+    assert tr.trades == []
+
+
+def test_open_refuses_sell_when_target_already_hit(tmp_path):
+    tr = TradeTracker(tmp_path / "t.json")
+    rec = tr.open_trade(_Dec2(3670, 3673, 3667, direction="SELL"), _Snap(),
+                        ["trend"], live_price=3660)
+    assert rec is None
+
+
+def test_open_accepts_when_price_is_between_levels(tmp_path):
+    tr = TradeTracker(tmp_path / "t.json")
+    rec = tr.open_trade(_Dec2(3670, 3667, 3673), _Snap(), ["trend"], live_price=3671)
+    assert rec is not None and rec.status == "OPEN"
+
+
+def test_first_scan_cancels_fake_win(tmp_path):
+    """الحارس الثاني: الفحص الأول لا يحتسب إصابة حدثت قبل الميلاد."""
+    from orchestrator.chart import Candle
+    tr = TradeTracker(tmp_path / "t.json")
+    now = time.time()
+    rec = tr.open_trade(_Dec2(3670, 3667, 3673, ts=now - 30), _Snap(),
+                        ["trend"], live_price=3670)
+    rec.open_price = 3676.0        # السعر لحظة الفتح كان فوق الهدف
+    closed = tr.scan([Candle(int(now - 20), 3675, 3677, 3674, 3676, 1)],
+                     now=now, live_price=3676)
+    assert closed and closed[0].status == "CANCELLED"
+    assert closed[0].r_multiple == 0.0, "لا ربح وهمي"
+    assert tr.stats()["total"] == 0, "الملغاة لا تدخل الإحصاءات"
+
+
+def test_legit_fast_win_is_kept(tmp_path):
+    """الربح الحقيقي بعد الفتح يبقى ربحاً — الحارس لا يقتل الصفقات الرابحة."""
+    from orchestrator.chart import Candle
+    tr = TradeTracker(tmp_path / "t.json")
+    now = time.time()
+    assert tr.open_trade(_Dec2(3670, 3667, 3673, ts=now - 40), _Snap(),
+                         ["trend"], live_price=3670)   # فُتحت عند 3670 فعلاً
+    closed = tr.scan([Candle(int(now - 20), 3670, 3674, 3669, 3673, 1)],
+                     now=now, live_price=3673)        # ثم بلغت الهدف بعده
+    assert closed and closed[0].status == "WIN"
+    assert closed[0].r_multiple == pytest.approx(1.0)
+
+
+class _MM:
+    """مدير مصغّر لاختبار إعادة التثبيت على السعر اللحظي."""
+    def __init__(self, px):
+        self._px = px
+        self._last_price = 0.0
+
+    async def live_price(self):
+        return self._px
+
+
+def _cons(direction="BUY"):
+    from orchestrator.strategies import Consensus
+    if direction == "BUY":
+        return Consensus(direction="BUY", trade=True, votes={}, agree=["trend"],
+                         oppose=[], abstain=[], confidence=80, entry=3670.0,
+                         sl=3667.0, tp1=3673.0, tp2=3675.0, rr=1.67, reason="إجماع")
+    return Consensus(direction="SELL", trade=True, votes={}, agree=["trend"],
+                     oppose=[], abstain=[], confidence=80, entry=3670.0,
+                     sl=3673.0, tp1=3667.0, tp2=3665.0, rr=1.67, reason="إجماع")
+
+
+def test_reanchor_cancels_when_price_passed_target():
+    from orchestrator.manager import Manager
+    c = _cons("BUY")
+    out, _ref, note = asyncio.run(Manager._reanchor(_MM(3676.0), c))
+    assert out.trade is False and "أُلغيت" in note
+
+
+def test_reanchor_cancels_when_stop_broken():
+    from orchestrator.manager import Manager
+    out, _ref, note = asyncio.run(Manager._reanchor(_MM(3666.0), _cons("BUY")))
+    assert out.trade is False
+
+
+def test_reanchor_shifts_levels_keeping_rr():
+    from orchestrator.manager import Manager
+    c = _cons("BUY")
+    before_risk = c.entry - c.sl
+    before_rr = c.rr
+    out, _ref, note = asyncio.run(Manager._reanchor(_MM(3671.5), c))
+    assert out.trade and out.entry == pytest.approx(3671.5)
+    assert (out.entry - out.sl) == pytest.approx(before_risk), "المخاطرة محفوظة"
+    assert out.rr == pytest.approx(before_rr), "R:R محفوظ"
+    assert abs(out.tp1 - out.entry) == pytest.approx(3.0), "المسافة للهدف محفوظة"
+
+
+def test_reanchor_sell_passed_target_cancelled():
+    from orchestrator.manager import Manager
+    out, _ref, note = asyncio.run(Manager._reanchor(_MM(3664.0), _cons("SELL")))
+    assert out.trade is False
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ⑧ منقّي HTML — كان يرفض «< س >» فيُفقد رسائل المحللين
+# ══════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("raw,expect", [
+    ("نص <b>عريض</b>", "نص <b>عريض</b>"),
+    ("نص < س > ص", "نص &lt; س > ص"),
+    ("a < b", "a &lt; b"),
+    ("<i>مائل</i> و <code>x</code>", "<i>مائل</i> و <code>x</code>"),
+    ("A & B", "A &amp; B"),
+    ("&amp; سليم", "&amp; سليم"),
+    ("</b>شارد", "شارد"),
+])
+def test_sanitize_html_whitelist(raw, expect):
+    from orchestrator.telegram_client import sanitize_html
+    assert sanitize_html(raw) == expect
+
+
+def test_sanitize_html_closes_open_tags():
+    from orchestrator.telegram_client import sanitize_html
+    out = sanitize_html("<b>بلا إغلاق")
+    assert out.endswith("</b>")
+
+
+def test_sanitize_html_strips_unknown_tags():
+    from orchestrator.telegram_client import sanitize_html
+    out = sanitize_html("<script>سيء</script>")
+    assert "<script" not in out and "&lt;script" in out

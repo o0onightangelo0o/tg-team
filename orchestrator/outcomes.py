@@ -90,6 +90,12 @@ class OutcomeWatcher:
 
         chat = await self.manager.resolve_chat_id()
         for rec in closed:
+            # صفقة أُلغيت لأنها وُلدت متأخرة: لا نتيجة تُعلن ولا تعلّم منها
+            if rec.status == "CANCELLED":
+                log.warning("🚫 %s أُلغيت قبل التنفيذ — لا بطاقة نتيجة", rec.id[:14])
+                if chat and self.tg and self.cfg.broadcast_to_group:
+                    await self._announce_cancel(chat, rec)
+                continue
             self.closed += 1
             # ① نتيجة العضو: يُغذّي تعلّمه الذاتي
             lessons: list[str] = []
@@ -132,6 +138,22 @@ class OutcomeWatcher:
                 self.manager.evolver.record_vote(role, "RIGHT" if rec.status == "WIN" else "WRONG")
             elif vote in ("BUY", "SELL"):
                 self.manager.evolver.record_vote(role, "WRONG" if rec.status == "WIN" else "RIGHT")
+
+    async def _announce_cancel(self, chat: str, rec) -> None:
+        """إعلان صريح بإلغاء صفقة لم تُنفَّذ — الصدق أفضل من نتيجة وهمية."""
+        txt = (
+            "🚫 <b>أُلغيت صفقة قبل تنفيذها</b>\n"
+            "➖➖➖➖➖➖➖➖\n"
+            f"{'🟢 شراء' if rec.direction == 'BUY' else '🔴 بيع'} · فريم {rec.timeframe}\n"
+            f"كان الدخول <b>{rec.entry:,.2f}</b> · الهدف <b>{rec.tp1:,.2f}</b>\n"
+            f"السبب: {rec.reason or 'السعر تجاوز الهدف قبل التنفيذ'}\n"
+            "➖➖➖➖➖➖➖➖\n"
+            "<i>لم تُحتسب ربحاً ولا خسارة — الصفقة لم تكن موجودة.</i>"
+        )
+        try:
+            await self.tg.send_message(chat, txt)
+        except TelegramError as exc:
+            log.warning("تعذّر إعلان الإلغاء: %s", str(exc)[:90])
 
     # ══════════════════════════════════════════════════════════════
     async def _announce(self, chat: str, rec, lessons: list[str]) -> None:

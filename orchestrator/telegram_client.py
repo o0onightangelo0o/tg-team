@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import os
 import uuid
 from typing import Any
@@ -24,16 +25,70 @@ class TelegramError(RuntimeError):
     pass
 
 
+ALLOWED_TAGS = ("b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
+                "code", "pre", "a", "blockquote", "tg-spoiler", "span")
+
+_TAG_RE = re.compile(
+    r"<(/?)(?:" + "|".join(ALLOWED_TAGS) + r")(?:\s[^<>]*)?>", re.IGNORECASE)
+
+
 def sanitize_html(text: str) -> str:
     """
-    يمنع رفض تيليجرام للوسوم: يزيل الوسوم الفارغة <> و</>، ويحوّل & المفردة
-    إلى &amp; (بدون إفساد &amp; الموجودة أصلاً).
+    حماية صارمة من رفض تيليجرام للوسوم (العطل الحقيقي: رسائل محللين لم تُرسل).
+
+    كان المنقّي يزيل «<>» و«</>» فقط، لكن تيليجرام يرفض **أي** وسم غير معروف
+    مثل «< س >» أو وسم بلا إغلاق. القاعدة الآن (قائمة بيضاء):
+      ① كل «<» لا يبدأ وسمًا مسموحًا ⇒ يُهرَّب إلى &lt;
+      ② الوسوم المسموحة غير المتوازنة ⇒ تُغلق تلقائياً أو تُزال
+      ③ «&» المفردة ⇒ &amp; (بلا إفساد الكيانات الصحيحة)
     """
-    import re as _re
-    text = _re.sub(r"<\s*>", "", text)
-    text = _re.sub(r"<\s*/\s*>", "", text)
-    # & غير متبوعة بكيان صحيح → &amp;
-    text = _re.sub(r"&(?!(?:amp|lt|gt|quot|#\d+|#x[0-9A-Fa-f]+);)", "&amp;", text)
+    if not text:
+        return ""
+
+    # ① هرّب كل «<» لا يبدأ وسمًا من القائمة البيضاء
+    out: list[str] = []
+    i = 0
+    tags: list[tuple[str, bool]] = []          # (name, is_close)
+    while True:
+        j = text.find("<", i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        m = _TAG_RE.match(text, j)
+        if m:
+            raw = m.group(0)
+            is_close = bool(m.group(1))
+            name = raw.strip("<>/ ").split()[0].lower() if raw.strip("<>/ ") else ""
+            if is_close:
+                # وسم إغلاق لا يقابل فتحًا ⇒ احذفه
+                if any(n == name for n, _ in tags):
+                    out.append(text[i:j])
+                    out.append(raw)
+                    # انزع آخر فتح مطابق
+                    for k in range(len(tags) - 1, -1, -1):
+                        if tags[k][0] == name:
+                            tags.pop(k)
+                            break
+                else:
+                    out.append(text[i:j])       # احذف الإغلاق الشارد
+            else:
+                out.append(text[i:j])
+                out.append(raw)
+                if name != "br":
+                    tags.append((name, False))
+            i = m.end()
+        else:
+            out.append(text[i:j])
+            out.append("&lt;")                   # ليس وسمًا مسموحًا
+            i = j + 1
+    text = "".join(out)
+
+    # ② أغلق ما بقي مفتوحًا (تيليجرام يرفض الوسم غير المغلق)
+    for name, _ in reversed(tags):
+        text += f"</{name}>"
+
+    # ③ «&» المفردة ⇒ &amp;
+    text = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9A-Fa-f]+);)", "&amp;", text)
     return text
 
 

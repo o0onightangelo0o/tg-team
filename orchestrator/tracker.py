@@ -47,7 +47,9 @@ class TradeRecord:
     hold_min: float = 30.0
 
     # ── حالة الإغلاق ──────────────────────────────────────────────
-    status: str = "OPEN"          # OPEN | WIN | LOSS | TIME
+    status: str = "OPEN"          # OPEN | WIN | LOSS | TIME | CANCELLED
+    first_scan_done: bool = False  # حارس الفحص الأول (منع ربح وهمي)
+    open_price: float = 0.0        # السعر اللحظي لحظة الفتح (مرجع الحارس)
     closed_ts: float = 0.0
     exit_price: float = 0.0
     r_multiple: float = 0.0
@@ -113,7 +115,39 @@ class TradeTracker:
                 log.warning("سجل دائم تالف: %s", str(exc)[:90])
 
     # ── الفتح ────────────────────────────────────────────────────
-    def open_trade(self, decision, snap, contributors: list[str]) -> TradeRecord:
+    @staticmethod
+    def already_resolved(direction: str, entry: float, sl: float, tp1: float,
+                         price: float) -> str:
+        """
+        هل السعر الحالي تجاوز الهدف أو كسر الوقف **قبل** أن تُفتح الصفقة؟
+        إن كان كذلك فهي فرصة فائتة — لا تُفتح، ولا تُحتسب ربحاً لم يحدث.
+        """
+        if not price or not entry:
+            return ""
+        if direction == "BUY":
+            if price >= tp1:
+                return "الهدف مُحقَّق أصلاً قبل الفتح — الفرصة ذهبت"
+            if price <= sl:
+                return "الوقف مكسور أصلاً قبل الفتح"
+        else:
+            if price <= tp1:
+                return "الهدف مُحقَّق أصلاً قبل الفتح — الفرصة ذهبت"
+            if price >= sl:
+                return "الوقف مكسور أصلاً قبل الفتح"
+        return ""
+
+    def open_trade(self, decision, snap, contributors: list[str],
+                   live_price: float = 0.0) -> TradeRecord | None:
+        # ── حارس أخير: لا تفتح صفقة أهدافها خلف السعر الحالي ──
+        # (هذا بالضبط ما أنتج «ربحاً» فورياً لصفقة لم تقترب من هدفها)
+        px = live_price or getattr(decision, "entry", 0.0)
+        reason = self.already_resolved(decision.direction, decision.entry,
+                                       decision.sl, decision.tp1, px)
+        if reason:
+            log.warning("🚫 رُفض فتح الصفقة: %s (سعر %.2f · هدف %.2f)",
+                        reason, px, decision.tp1)
+            return None
+
         rec = TradeRecord(
             id=decision.id, ts=decision.ts, timeframe=decision.timeframe,
             direction=decision.direction, entry=decision.entry, sl=decision.sl,
@@ -122,6 +156,7 @@ class TradeTracker:
             source=decision.source, votes=dict(decision.votes or {}),
             contributors=list(contributors),
             hold_min=float(getattr(decision, "hold_min", 30) or 30),
+            open_price=float(px or 0.0),
         )
         self.trades.append(rec)
         self.save()
@@ -172,6 +207,28 @@ class TradeTracker:
             if not after:
                 continue
 
+            # ── حارس الفحص الأول ──────────────────────────────────────
+            # إن كان السعر اللحظي قد بلغ الوقف/الهدف قبل لحظة الفتح، فهذا ليس
+            # «إصابة» بل صفقة دخلت متأخرة. نُهملها ولا نُعلن ربحاً وهمياً.
+            if live_price and not t.first_scan_done:
+                t.first_scan_done = True
+                # المرجع هو السعر لحظة الفتح: إن كانت الأهداف قد بلغت **عند
+                # الميلاد** فالربح وهمي؛ أما إن بلغها السعر بعد الفتح فهو ربح
+                # حقيقي نُبقي عليه.
+                if t.open_price and self.already_resolved(
+                        t.direction, t.entry, t.sl, t.tp1, t.open_price):
+                    t.status = "CANCELLED"
+                    t.reason = "أُلغيت: السعر كان قد بلغ الهدف/الوقف قبل الفتح"
+                    t.closed_ts = now
+                    t.exit_price = round(t.open_price, 2)
+                    t.r_multiple = 0.0
+                    t.result_posted = True        # لا إعلان ربح وهمي
+                    self.save()
+                    closed.append(t)          # ليُعلن الإلغاء صراحةً (بلا نتيجة)
+                    log.warning("🚫 %s: %s (دخول %.2f · سعر الفتح %.2f)",
+                                t.id[:14], t.reason, t.entry, t.open_price)
+                    continue
+
             hit = None
             for c in after:
                 if t.direction == "BUY":
@@ -218,7 +275,8 @@ class TradeTracker:
 
     # ── الإحصاءات ────────────────────────────────────────────────
     def stats(self) -> dict:
-        closed = [t for t in self.trades if t.status != "OPEN"]
+        closed = [t for t in self.trades
+                  if t.status not in ("OPEN", "CANCELLED")]
         if not closed:
             return {"total": 0, "open": len([t for t in self.trades if t.status == "OPEN"]),
                     "wins": 0, "losses": 0, "win_rate": 0.0, "r_sum": 0.0,

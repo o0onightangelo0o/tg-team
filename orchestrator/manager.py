@@ -125,10 +125,12 @@ class Manager:
             target = chat_id or await self.resolve_chat_id()
             self.stats["rounds"] += 1
             self.stats["last_round"] = time.time()
+            self._last_price = 0.0
 
             try:
                 # ① بيانات السوق الحقيقية
                 snap = await self.feed.snapshot(force=True)
+                self._last_price = snap.price
                 tf = (timeframe
                       or (self.cfg.cycle_timeframe
                           if self.cfg.cycle_timeframe in ("1m", "5m", "15m")
@@ -146,6 +148,13 @@ class Manager:
                 # ⑤ تعليق المدير (اختياري — له بديل حتمي)
                 comment = await self._comment(debate, consensus)
 
+                # ⑥-٠ المستويات تُثبَّت على السعر اللحظي بعد انتهاء النقاش
+                consensus, live_px, shift_note = await self._reanchor(consensus)
+                if live_px:
+                    self._last_price = live_px
+                if shift_note:
+                    comment = (f"{comment}\n" if comment else "") + f"⚙️ {shift_note}"
+
                 # ⑥ القرار النهائي
                 decision = self._build_decision(snap, tf, consensus, comment)
                 await self._post_decision(target, snap, decision, signals, consensus)
@@ -157,7 +166,14 @@ class Manager:
                         log.info("⏸️ صفقة %s ما زالت مفتوحة — لا صفقة جديدة متعارضة",
                                  decision.timeframe)
                     else:
-                        self.tracker.open_trade(decision, snap, consensus.agree)
+                        rec = self.tracker.open_trade(decision, snap,
+                                                      consensus.agree,
+                                                      live_price=live_px)
+                        if rec is None:
+                            # رُفضت لأن السعر تجاوز هدفها قبل الفتح (حارس أخير)
+                            decision.trade = False
+                            decision.reason = ("السعر بلغ الهدف قبل تنفيذ "
+                                               "الصفقة — أُلغيت ولا تُحتسب")
                 # ⑧ تثبيت الصفقة في المجموعة (شارت بمستوياتها + بطاقة القرار)
                 await self._publish_and_pin(target, snap, decision, tf)
                 await self._persist(decision)
@@ -315,6 +331,63 @@ class Manager:
             except Exception:  # noqa: BLE001
                 pass
         return ""
+
+    # ══════════════════════════════════════════════════════════════
+    #  ⑥-٠ إعادة تثبيت المستويات على السعر **اللحظي**
+    # ══════════════════════════════════════════════════════════════
+    async def _reanchor(self, c: "Consensus") -> tuple["Consensus", float, str]:
+        """
+        عطل حقيقي وقع: المستويات تُحسب من لقطة قبل بدء النقاش، والنقاش يستغرق
+        ~5.5 دقيقة. فإن تحرّك السعر خلالها أصبح «الدخول» سعراً تاريخياً وربما
+        صار الهدف **خلف** السعر الحقيقي ⇒ تُعلن الصفقة ربحاً فوراً وهي لم تُنفَّذ.
+
+        الحل: نُبقي اتجاه الإجماع ونسب R كما هي، ونُعيد تثبيت الدخول على السعر
+        اللحظي، ونُزيح الوقف والأهداف بنفس مقدار الانزياح (يحفظ R:R ومخاطرة
+        الـATR كما خطّطها المحللون). وإن كان السعر اللحظي قد بلغ الهدف أو الوقف
+        أصلاً ⇒ تُلغى الصفقة: الفرصة ذهبت ولا نطارد سعراً فات.
+        """
+        live = 0.0
+        try:
+            live = await self.live_price()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("تعذّر جلب السعر اللحظي لإعادة التثبيت: %s", str(exc)[:90])
+
+        ref = live or self._last_price or c.entry
+        if not ref or not c.trade or not c.entry:
+            return c, ref, ""
+
+        shift = ref - c.entry
+        if abs(shift) < 0.05:
+            return c, ref, ""
+
+        # ── الفحص أولاً على المستويات **الأصلية** التي حلّلها الفريق ──
+        #    (الإزاحة قبل الفحص كانت تُخفي العطل: الهدف يهرب مع السعر)
+        if c.direction == "BUY":
+            hit_target, hit_stop = ref >= c.tp1, ref <= c.sl
+        else:
+            hit_target, hit_stop = ref <= c.tp1, ref >= c.sl
+        if hit_target or hit_stop:
+            why = ("السعر اللحظي بلغ الهدف قبل التنفيذ — الفرصة ذهبت ولا نطارد"
+                   if hit_target else
+                   "السعر اللحظي كسر الوقف قبل التنفيذ — الصفقة لم تعد صالحة")
+            c.trade = False
+            c.direction = "NO_TRADE"
+            c.reason = f"{why}. (تغيّر السعر {shift:+.2f}$ خلال النقاش)"
+            log.warning("🚫 أُلغيت الصفقة: %s (انزياح %+.2f$)", why, shift)
+            return c, ref, f"أُلغيت قبل التنفيذ: {why}"
+
+        # ── لم يبلغ الهدف ولا الوقف: نُزيح البنية كاملةً بنفس الانزياح ──
+        sl, tp1, tp2 = c.sl + shift, c.tp1 + shift, c.tp2 + shift
+        risk = abs(ref - sl)
+        if risk < 0.05:
+            return c, ref, ""
+        old = (c.entry, c.sl, c.tp1, c.tp2)
+        c.entry, c.sl, c.tp1, c.tp2 = ref, sl, tp1, tp2
+        c.rr = round(abs(c.tp2 - ref) / risk, 2)
+        log.info("🎯 أُعيد تثبيت المستويات على السعر اللحظي: دخول %.2f→%.2f "
+                 "(انزياح %+.2f$) · وقف %.2f · هدف %.2f",
+                 old[0], ref, shift, sl, tp1)
+        return c, ref, f"انزياح {shift:+.2f}$ عبر النقاش"
 
     # ══════════════════════════════════════════════════════════════
     #  ⑥ القرار
